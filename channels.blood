@@ -1,0 +1,473 @@
+/// Channels: sessions, forwarded ports and the agent, over one connection (RFC 4254), with the
+/// extensions `keepalive@openssh.com` and `auth-agent@openssh.com`.
+namespace ssh
+
+const MSG_GLOBAL: u8 = 80
+const MSG_GLOBAL_YES: u8 = 81
+const MSG_GLOBAL_NO: u8 = 82
+const MSG_OPEN: u8 = 90
+const MSG_OPEN_YES: u8 = 91
+const MSG_OPEN_NO: u8 = 92
+const MSG_WINDOW: u8 = 93
+const MSG_DATA: u8 = 94
+const MSG_EXTENDED: u8 = 95
+const MSG_EOF: u8 = 96
+const MSG_CLOSE: u8 = 97
+const MSG_REQUEST: u8 = 98
+const MSG_REQUEST_YES: u8 = 99
+const MSG_REQUEST_NO: u8 = 100
+
+/// How much the server may send before we have taken it.
+const WINDOW: u32 = 4194304
+const CHUNK: u32 = 32768
+
+struct Channel {
+    id: u32
+    remote: u32
+    open: bool
+    /// How much the server still takes, and its largest piece.
+    room: u64
+    piece: u64
+    /// How much the server may still send, and what we have taken since we last said so.
+    allowed: u64
+    taken: u64
+    /// Data that waits for room.
+    outbox: std.bytes.Bytes
+    eof_wanted: bool
+    eof_sent: bool
+    close_wanted: bool
+    close_sent: bool
+    /// Messages for before it opens.
+    early: Vec<Vec<u8>>
+    /// Requests waiting for their answer, in order.
+    asked: std.VecDeque<str>
+    agent: bool
+}
+
+/// A global request waiting for its answer.
+enum Asked {
+    Ping
+    Listen { host: str, port: u32 }
+    Unlisten
+}
+
+priv fn Client.find(c: Client, id: u32) -> Option<u64> {
+    for i in 0..c.channels.len() { if c.channels[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn Client.place(c: Client, id: u32) -> u64 fails { SshError } {
+    let .Some(i) = c.find(id) else { fail broken("there is no channel $id") }
+    i
+}
+
+priv fn Client.new_channel(mut c: Client) -> u32 {
+    let id: u32 = c.next_channel
+    c.next_channel = c.next_channel.wrapping_add(1)
+    c.channels.push(Channel {
+        id
+        remote: 0
+        open: false
+        room: 0
+        piece: 0
+        allowed: WINDOW.to_u64()
+        taken: 0
+        outbox: std.bytes.Bytes.new()
+        eof_wanted: false
+        eof_sent: false
+        close_wanted: false
+        close_sent: false
+        early: Vec.new<Vec<u8>>()
+        asked: std.VecDeque.new<str>()
+        agent: false
+    })
+    id
+}
+
+priv fn Client.ask_open(mut c: Client, kind: str, extra: [u8]) -> u32 needs { std.sys.Random } fails { SshError } {
+    if !c.logged_in { fail broken("not logged in yet") }
+    let id: u32 = c.new_channel()
+    let out = std.bytes.Bytes.new()
+    out.push_byte(MSG_OPEN)
+    put_text(mut out, kind)
+    out.push_u32_be(id)
+    out.push_u32_be(WINDOW)
+    out.push_u32_be(CHUNK)
+    out.push_bytes(extra)
+    c.post(out.view_of())?
+    id
+}
+
+/// Opens a session, for a shell, a command or a subsystem, and gives the number of its channel.
+/// What is asked of the channel or sent on it before it opens waits for that.
+pub fn Client.open_session(mut c: Client) -> u32 needs { std.sys.Random } fails { SshError } { c.ask_open("session", "")? }
+
+/// Asks the server to connect to `host:port`: the channel carries that connection. `from_host` and
+/// `from_port` say who it is for.
+pub fn Client.open_direct(mut c: Client, host: str, port: u32, from_host: str, from_port: u32) -> u32 needs { std.sys.Random } fails { SshError } {
+    let extra = std.bytes.Bytes.new()
+    put_text(mut extra, host)
+    extra.push_u32_be(port)
+    put_text(mut extra, from_host)
+    extra.push_u32_be(from_port)
+    c.ask_open("direct-tcpip", extra.view_of())?
+}
+
+/// Sends a channel's message now, or when the channel opens.
+priv fn Client.on_channel(mut c: Client, id: u32, kind: u8, rest: [u8]) needs { std.sys.Random } fails { SshError } {
+    let i: u64 = c.place(id)?
+    if c.channels[i].close_wanted { return }
+    if !c.channels[i].open {
+        let later = Vec.new<u8>()
+        later.push(kind)
+        for b in rest { later.push(b) }
+        c.channels[i].early.push(later)
+        return
+    }
+    c.tell(c.channels[i].remote, kind, rest)?
+}
+
+priv fn Client.tell(mut c: Client, remote: u32, kind: u8, rest: [u8]) needs { std.sys.Random } fails { SshError } {
+    let out = std.bytes.Bytes.with_capacity(rest.len() + 5)
+    out.push_byte(kind)
+    out.push_u32_be(remote)
+    out.push_bytes(rest)
+    c.post(out.view_of())?
+}
+
+priv fn Client.ask(mut c: Client, id: u32, request: str, answer: bool, rest: [u8]) needs { std.sys.Random } fails { SshError } {
+    let out = std.bytes.Bytes.new()
+    put_text(mut out, request)
+    put_bool(mut out, answer)
+    out.push_bytes(rest)
+    let i: u64 = c.place(id)?
+    if answer { c.channels[i].asked.push_back(request.clone()) }
+    c.on_channel(id, MSG_REQUEST, out.view_of())?
+}
+
+/// The size of a terminal.
+@derive(std.Copy)
+pub struct Size {
+    pub cols: u32
+    pub rows: u32
+    /// In pixels; 0 when it isn't known.
+    pub width: u32 = 0
+    pub height: u32 = 0
+}
+
+priv fn put_size(mut out: std.bytes.Bytes, size: Size) {
+    for n in [size.cols, size.rows, size.width, size.height] { out.push_u32_be(n) }
+}
+
+/// Asks for a terminal. `modes` are pairs of the opcodes of RFC 4254, section 8, and their values.
+pub fn Client.pty(mut c: Client, channel: u32, term: str, size: Size, modes: [(u8, u32)]) needs { std.sys.Random } fails { SshError } {
+    let out = std.bytes.Bytes.new()
+    put_text(mut out, term)
+    put_size(mut out, size)
+    let list = std.bytes.Bytes.new()
+    for (code, value) in modes {
+        list.push_byte(code)
+        list.push_u32_be(value)
+    }
+    list.push_byte(0)
+    put_string(mut out, list.view_of())
+    c.ask(channel, "pty-req", true, out.view_of())?
+}
+
+pub fn Client.resize(mut c: Client, channel: u32, size: Size) needs { std.sys.Random } fails { SshError } {
+    let out = std.bytes.Bytes.new()
+    put_size(mut out, size)
+    c.ask(channel, "window-change", false, out.view_of())?
+}
+
+/// Sets a variable for the program. Servers take only a few, and there is no answer.
+pub fn Client.variable(mut c: Client, channel: u32, name: str, value: str) needs { std.sys.Random } fails { SshError } {
+    let out = std.bytes.Bytes.new()
+    put_text(mut out, name)
+    put_text(mut out, value)
+    c.ask(channel, "env", false, out.view_of())?
+}
+
+pub fn Client.shell(mut c: Client, channel: u32) needs { std.sys.Random } fails { SshError } { c.ask(channel, "shell", true, "")? }
+
+pub fn Client.exec(mut c: Client, channel: u32, command: str) needs { std.sys.Random } fails { SshError } {
+    let out = std.bytes.Bytes.new()
+    put_text(mut out, command)
+    c.ask(channel, "exec", true, out.view_of())?
+}
+
+/// Starts a service of the server, as `sftp`.
+pub fn Client.subsystem(mut c: Client, channel: u32, name: str) needs { std.sys.Random } fails { SshError } {
+    let out = std.bytes.Bytes.new()
+    put_text(mut out, name)
+    c.ask(channel, "subsystem", true, out.view_of())?
+}
+
+/// Sends a signal to the program, without `SIG`: `INT`, `TERM`, `KILL`...
+pub fn Client.signal(mut c: Client, channel: u32, name: str) needs { std.sys.Random } fails { SshError } {
+    let out = std.bytes.Bytes.new()
+    put_text(mut out, name)
+    c.ask(channel, "signal", false, out.view_of())?
+}
+
+/// Lets the programs of the session use our ssh-agent: each use arrives as `Event.Agent`.
+pub fn Client.forward_agent(mut c: Client, channel: u32) needs { std.sys.Random } fails { SshError } {
+    c.channels[c.place(channel)?].agent = true
+    c.ask(channel, "auth-agent-req@openssh.com", true, "")?
+}
+
+/// Sends data. What the server doesn't take yet waits here: see `waiting`.
+pub fn Client.send(mut c: Client, channel: u32, data: [u8]) needs { std.sys.Random } fails { SshError } {
+    let i: u64 = c.place(channel)?
+    if c.channels[i].eof_wanted || c.channels[i].close_wanted { return }
+    c.channels[i].outbox.push_bytes(data)
+    c.flush(i)?
+}
+
+/// How much of what was sent on a channel still waits for the server to take it. Stop reading the
+/// source of the data while it is large.
+pub fn Client.waiting(c: Client, channel: u32) -> u64 {
+    match c.find(channel) {
+        .Some(i) => c.channels[i].outbox.len(),
+        .None => 0,
+    }
+}
+
+/// Says that no more data will be sent, after what is waiting.
+pub fn Client.finish(mut c: Client, channel: u32) needs { std.sys.Random } fails { SshError } {
+    let i: u64 = c.place(channel)?
+    c.channels[i].eof_wanted = true
+    c.flush(i)?
+}
+
+/// Closes a channel, after what is waiting. `Event.Closed` tells when it is gone.
+pub fn Client.close(mut c: Client, channel: u32) needs { std.sys.Random } fails { SshError } {
+    let .Some(i) = c.find(channel) else { return }
+    c.channels[i].close_wanted = true
+    c.flush(i)?
+}
+
+/// Sends what fits in the server's window, and then the end if it was asked for.
+priv fn Client.flush(mut c: Client, i: u64) needs { std.sys.Random } fails { SshError } {
+    if !c.channels[i].open || c.channels[i].close_sent { return }
+    let remote: u32 = c.channels[i].remote
+    while c.channels[i].outbox.len() > 0 && c.channels[i].room > 0 {
+        let size: u64 = c.channels[i].outbox.len()
+        for most in [c.channels[i].room, c.channels[i].piece, CHUNK.to_u64()] { if most < size { size = most } }
+        let part = std.bytes.Bytes.with_capacity(size + 4)
+        put_string(mut part, c.channels[i].outbox.view_range(0, size))
+        c.channels[i].outbox.consume(size)
+        c.channels[i].room -= size
+        c.tell(remote, MSG_DATA, part.view_of())?
+    }
+    if c.channels[i].outbox.len() > 0 { return }
+    if c.channels[i].eof_wanted && !c.channels[i].eof_sent {
+        c.channels[i].eof_sent = true
+        c.tell(remote, MSG_EOF, "")?
+    }
+    if c.channels[i].close_wanted {
+        c.channels[i].close_sent = true
+        c.tell(remote, MSG_CLOSE, "")?
+    }
+}
+
+/// The data of an event has been taken: the server may send as much again.
+fn Client.consumed(mut c: Client, channel: u32, size: u64) needs { std.sys.Random } fails { SshError } {
+    let .Some(i) = c.find(channel) else { return }
+    c.channels[i].taken += size
+    if c.channels[i].taken < WINDOW.to_u64() / 4 || c.channels[i].close_sent { return }
+    let more = std.bytes.Bytes.new()
+    more.push_u32_be(c.channels[i].taken.to_u32())
+    c.channels[i].allowed += c.channels[i].taken
+    c.channels[i].taken = 0
+    c.tell(c.channels[i].remote, MSG_WINDOW, more.view_of())?
+}
+
+priv fn Client.ask_all(mut c: Client, request: str, rest: [u8], move what: Asked) needs { std.sys.Random } fails { SshError } {
+    if !c.logged_in { fail broken("not logged in yet") }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(MSG_GLOBAL)
+    put_text(mut out, request)
+    put_bool(mut out, true)
+    out.push_bytes(rest)
+    c.asked.push_back(what)
+    c.post(out.view_of())?
+}
+
+/// Asks the server for a sign of life: any server answers, with `Event.Pong`. Useful every few
+/// seconds, to keep the connection through routers and to notice when it is lost.
+pub fn Client.ping(mut c: Client) needs { std.sys.Random } fails { SshError } { c.ask_all("keepalive@openssh.com", "", Asked.Ping)? }
+
+/// Asks the server to listen on a port of its own and send us the connections as
+/// `Event.Incoming`. With port 0 the server chooses, and `Event.Listening` tells which.
+pub fn Client.listen(mut c: Client, host: str, port: u32) needs { std.sys.Random } fails { SshError } {
+    let out = std.bytes.Bytes.new()
+    put_text(mut out, host)
+    out.push_u32_be(port)
+    c.ask_all("tcpip-forward", out.view_of(), Asked.Listen { host: host.clone(), port })?
+}
+
+pub fn Client.stop_listening(mut c: Client, host: str, port: u32) needs { std.sys.Random } fails { SshError } {
+    let left = Vec.new<(str, u32)>()
+    for (h, p) in c.listening { if h != host || p != port { left.push((h.clone(), p)) } }
+    c.listening = left
+    let out = std.bytes.Bytes.new()
+    put_text(mut out, host)
+    out.push_u32_be(port)
+    c.ask_all("cancel-tcpip-forward", out.view_of(), Asked.Unlisten)?
+}
+
+fn Client.connection_message(mut c: Client, kind: u8, m: [u8]) needs { std.sys.Random } fails { SshError } {
+    match kind {
+        MSG_GLOBAL => {
+            let at: u64 = 1
+            let _ = get_text(m, mut at)?
+            // None is for a client: the answer keeps the server's own pings alive.
+            if get_bool(m, mut at)? { c.post([MSG_GLOBAL_NO])? }
+        },
+        MSG_GLOBAL_YES | MSG_GLOBAL_NO => c.global_answer(kind == MSG_GLOBAL_YES, m)?,
+        MSG_OPEN => c.server_opens(m)?,
+        MSG_OPEN_YES | MSG_OPEN_NO | MSG_WINDOW | MSG_DATA | MSG_EXTENDED | MSG_EOF | MSG_CLOSE | MSG_REQUEST | MSG_REQUEST_YES | MSG_REQUEST_NO => {
+            let at: u64 = 1
+            let id: u32 = get_u32(m, mut at)?
+            let .Some(i) = c.find(id) else { fail broken("a message for a channel that doesn't exist") }
+            c.channel_message(kind, m, i, id)?
+        },
+        _ => c.unimplemented()?,
+    }
+}
+
+priv fn Client.global_answer(mut c: Client, yes: bool, m: [u8]) fails { SshError } {
+    let .Some(what) = c.asked.pop_front() else { fail broken("an answer to nothing") }
+    match what {
+        .Ping => c.events.push_back(Event.Pong),
+        .Unlisten => {},
+        .Listen { host, port } => {
+            if !yes {
+                c.events.push_back(Event.ListenRefused { host, port })
+                return
+            }
+            let at: u64 = 1
+            let real: u32 = if port == 0 { get_u32(m, mut at)? } else { port }
+            c.listening.push((host.clone(), real))
+            c.events.push_back(Event.Listening { host, port: real })
+        },
+    }
+}
+
+/// The server opens a channel: only for what we asked for before.
+priv fn Client.server_opens(mut c: Client, m: [u8]) needs { std.sys.Random } fails { SshError } {
+    let at: u64 = 1
+    let kind = get_text(m, mut at)?
+    let remote: u32 = get_u32(m, mut at)?
+    let room: u32 = get_u32(m, mut at)?
+    let piece: u32 = get_u32(m, mut at)?
+    let agent: bool = false
+    for one in c.channels { if one.agent { agent = true } }
+    let event: Option<Event> = .None
+    if kind == "forwarded-tcpip" {
+        let host = get_text(m, mut at)?
+        let port: u32 = get_u32(m, mut at)?
+        let from_host = get_text(m, mut at)?
+        let from_port: u32 = get_u32(m, mut at)?
+        let ours: bool = false
+        for (_, p) in c.listening { if p == port { ours = true } }
+        if ours { event = .Some(Event.Incoming { channel: c.next_channel, host, port, from_host, from_port }) }
+    } else if kind == "auth-agent@openssh.com" && agent {
+        event = .Some(Event.Agent { channel: c.next_channel })
+    }
+    let out = std.bytes.Bytes.new()
+    let .Some(told) = event else {
+        out.push_u32_be(1)
+        put_text(mut out, "not asked for")
+        put_text(mut out, "")
+        c.tell(remote, MSG_OPEN_NO, out.view_of())?
+        return
+    }
+    let id: u32 = c.new_channel()
+    let i: u64 = c.channels.len() - 1
+    c.channels[i].open = true
+    c.channels[i].remote = remote
+    c.channels[i].room = room.to_u64()
+    c.channels[i].piece = piece.to_u64()
+    for n in [id, WINDOW, CHUNK] { out.push_u32_be(n) }
+    c.tell(remote, MSG_OPEN_YES, out.view_of())?
+    c.events.push_back(told)
+}
+
+priv fn Client.channel_message(mut c: Client, kind: u8, m: [u8], i: u64, id: u32) needs { std.sys.Random } fails { SshError } {
+    let at: u64 = 5
+    let answer: bool = kind == MSG_OPEN_YES || kind == MSG_OPEN_NO
+    if answer == c.channels[i].open { fail broken("channel message out of order") }
+    match kind {
+        MSG_OPEN_YES => {
+            c.channels[i].remote = get_u32(m, mut at)?
+            c.channels[i].room = get_u32(m, mut at)?.to_u64()
+            c.channels[i].piece = get_u32(m, mut at)?.to_u64()
+            if c.channels[i].piece == 0 { fail broken("a channel that takes nothing") }
+            c.channels[i].open = true
+            c.events.push_back(Event.Opened { channel: id })
+            let early = std.mem.replace(mut c.channels[i].early, Vec.new<Vec<u8>>())
+            for one in early { c.tell(c.channels[i].remote, one[0], one.view_of()[1..one.len()])? }
+            c.flush(i)?
+        },
+        MSG_OPEN_NO => {
+            let reason: u32 = get_u32(m, mut at)?
+            let message = plain_text(get_text(m, mut at)?)
+            c.drop_channel(id)
+            c.events.push_back(Event.OpenRefused { channel: id, reason, message })
+        },
+        MSG_WINDOW => {
+            c.channels[i].room += get_u32(m, mut at)?.to_u64()
+            if c.channels[i].room > 0xFFFFFFFF { fail broken("the window is too large") }
+            c.flush(i)?
+        },
+        MSG_DATA | MSG_EXTENDED => {
+            let what: u32 = if kind == MSG_EXTENDED { get_u32(m, mut at)? } else { 0 }
+            let bytes = get_string(m, mut at)?
+            let size: u64 = bytes.len()
+            if size > c.channels[i].allowed { fail broken("more data than the window lets") }
+            c.channels[i].allowed -= size
+            if kind == MSG_DATA {
+                c.events.push_back(Event.Data { channel: id, bytes })
+            } else if what == 1 {
+                c.events.push_back(Event.ErrorData { channel: id, bytes })
+            } else {
+                c.consumed(id, size)?
+            }
+        },
+        MSG_EOF => c.events.push_back(Event.Eof { channel: id }),
+        MSG_CLOSE => {
+            if !c.channels[i].close_sent { c.tell(c.channels[i].remote, MSG_CLOSE, "")? }
+            c.drop_channel(id)
+            c.events.push_back(Event.Closed { channel: id })
+        },
+        MSG_REQUEST_YES | MSG_REQUEST_NO => {
+            let .Some(request) = c.channels[i].asked.pop_front() else { fail broken("an answer to nothing") }
+            c.events.push_back(if kind == MSG_REQUEST_YES { Event.Accepted { channel: id, request } } else { Event.Refused { channel: id, request } })
+        },
+        _ => {
+            let request = get_text(m, mut at)?
+            let wants: bool = get_bool(m, mut at)?
+            let known: bool = true
+            match request {
+                "exit-status" => c.events.push_back(Event.ExitStatus { channel: id, code: get_u32(m, mut at)? }),
+                "exit-signal" => {
+                    let signal = plain_text(get_text(m, mut at)?)
+                    let _ = get_bool(m, mut at)?
+                    c.events.push_back(Event.ExitSignal { channel: id, signal, message: plain_text(get_text(m, mut at)?) })
+                },
+                _ => known = false,
+            }
+            if wants && !c.channels[i].close_sent { c.tell(c.channels[i].remote, if known { MSG_REQUEST_YES } else { MSG_REQUEST_NO }, "")? }
+        },
+    }
+}
+
+priv fn Client.drop_channel(mut c: Client, id: u32) {
+    if c.find(id) is .Some(i) {
+        let last: u64 = c.channels.len() - 1
+        c.channels.swap(i, last)
+        c.channels.truncate(last)
+    }
+}

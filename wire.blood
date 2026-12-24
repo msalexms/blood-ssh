@@ -92,7 +92,7 @@ fn get_mpint(data: [u8], mut at: u64) -> Vec<u8> fails { SshError } {
 fn names(list: str) -> Vec<str> {
     let out = Vec.new<str>()
     for name in list.split(",") {
-        if !name.is_empty() { out.push(name.to_owned()) }
+        if !name.is_empty() { out.push(name.clone()) }
     }
     out
 }

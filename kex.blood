@@ -1,0 +1,247 @@
+/// Key exchange: the negotiation and the key derivation of RFC 4253, sections 7 and 8, with the
+/// methods of RFC 8731 (Curve25519), RFC 5656 (NIST curves), RFC 8268 (fixed groups) and RFC 4419
+/// (a group chosen by the server).
+namespace ssh
+
+const KEX_NAMES: str = "curve25519-sha256,curve25519-sha256@libssh.org,ecdh-sha2-nistp256,ecdh-sha2-nistp384,ecdh-sha2-nistp521,diffie-hellman-group16-sha512,diffie-hellman-group18-sha512,diffie-hellman-group-exchange-sha256,diffie-hellman-group14-sha256"
+const KEY_NAMES: str = "ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,rsa-sha2-512,rsa-sha2-256"
+const CIPHER_NAMES: str = "chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes128-gcm@openssh.com,aes256-ctr,aes192-ctr,aes128-ctr"
+const MAC_NAMES: str = "hmac-sha2-256-etm@openssh.com,hmac-sha2-512-etm@openssh.com,hmac-sha2-256,hmac-sha2-512,hmac-sha1-etm@openssh.com,hmac-sha1"
+
+/// The sizes asked for in a group exchange, in bits (RFC 4419, section 3; RFC 8270).
+const GEX_MIN: u32 = 2048
+const GEX_WANT: u32 = 4096
+const GEX_MAX: u32 = 8192
+
+/// What a KEXINIT says.
+struct Offer {
+    kex: Vec<str>
+    keys: Vec<str>
+    ciphers_out: Vec<str>
+    ciphers_in: Vec<str>
+    macs_out: Vec<str>
+    macs_in: Vec<str>
+    compress_out: Vec<str>
+    compress_in: Vec<str>
+    guess: bool
+}
+
+/// What both sides will use. "Out" is from the client to the server.
+struct Choice {
+    kex: str
+    key: str
+    cipher_out: str
+    cipher_in: str
+    mac_out: str
+    mac_in: str
+}
+
+fn offer_message(kex: str, keys: str, ciphers: str, macs: str) -> Vec<u8> needs { std.sys.Random } fails { SshError } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(MSG_KEXINIT)
+    out.push_bytes(random(16)?.view_of())
+    put_text(mut out, kex)
+    put_text(mut out, keys)
+    for _ in 0..2u64 { put_text(mut out, ciphers) }
+    for _ in 0..2u64 { put_text(mut out, macs) }
+    for _ in 0..2u64 { put_text(mut out, "none") }
+    for _ in 0..2u64 { put_text(mut out, "") }
+    put_bool(mut out, false)
+    out.push_u32_be(0)
+    out.into_vec()
+}
+
+fn read_offer(message: [u8]) -> Offer fails { SshError } {
+    let at: u64 = 17
+    let lists = Vec.new<Vec<str>>()
+    for _ in 0..10u64 { lists.push(names(get_text(message, mut at)?)) }
+    let guess = get_bool(message, mut at)?
+    let _ = get_u32(message, mut at)?
+    Offer {
+        kex: lists[0].clone()
+        keys: lists[1].clone()
+        ciphers_out: lists[2].clone()
+        ciphers_in: lists[3].clone()
+        macs_out: lists[4].clone()
+        macs_in: lists[5].clone()
+        compress_out: lists[6].clone()
+        compress_in: lists[7].clone()
+        guess
+    }
+}
+
+/// The first of the client's names that the server also has.
+fn first_common(client: str, server: [str], what: str) -> str fails { SshError } {
+    for name in names(client) { if has_name(server, name) { return name.clone() } }
+    fail SshError.NoCommon { what: "$what: the server has ${joined(server)}" }
+}
+
+fn joined(list: [str]) -> str {
+    let out: str = ""
+    for one in list {
+        if !out.is_empty() { out.push(",") }
+        out.push(one)
+    }
+    out
+}
+
+fn choose_all(kex: str, keys: str, ciphers: str, macs: str, server: Offer) -> Choice fails { SshError } {
+    let cipher_out = first_common(ciphers, server.ciphers_out.view_of(), "cipher")?
+    let cipher_in = first_common(ciphers, server.ciphers_in.view_of(), "cipher")?
+    // The ciphers that authenticate have no separate MAC.
+    let mac_out = if cipher_out.ends_with("-ctr") { first_common(macs, server.macs_out.view_of(), "MAC")? } else { "" }
+    let mac_in = if cipher_in.ends_with("-ctr") { first_common(macs, server.macs_in.view_of(), "MAC")? } else { "" }
+    let _ = first_common("none", server.compress_out.view_of(), "compression")?
+    let _ = first_common("none", server.compress_in.view_of(), "compression")?
+    Choice {
+        kex: first_common(kex, server.kex.view_of(), "key exchange")?
+        key: first_common(keys, server.keys.view_of(), "host key")?
+        cipher_out
+        cipher_in
+        mac_out
+        mac_in
+    }
+}
+
+fn kex_hash(method: str) -> Hash {
+    if method.ends_with("sha512") || method == "ecdh-sha2-nistp521" { return .Sha512 }
+    if method == "ecdh-sha2-nistp384" { return .Sha384 }
+    .Sha256
+}
+
+/// The client's half of an exchange.
+struct Exchange {
+    method: str
+    /// The private number.
+    secret: Vec<u8>
+    /// What the client sent: `Q_C`, or `e` without zeros in front.
+    sent: Vec<u8>
+    /// The group, for Diffie-Hellman over a prime.
+    prime: Vec<u8>
+    generator: Vec<u8>
+}
+
+fn Exchange.over_prime(x: Exchange) -> bool { x.method.starts_with("diffie-hellman-") }
+
+/// The curve of `ecdh-sha2-nistp256` and the others.
+priv fn curve_name(method: str) -> str {
+    for name in ["nistp256", "nistp384"] { if method.ends_with(name) { return name.clone() } }
+    "nistp521"
+}
+
+/// Prepares the numbers of a method; a group exchange waits for the server's group.
+fn begin_exchange(method: str) -> Exchange needs { std.sys.Random } fails { SshError } {
+    let x = Exchange { method: method.clone(), secret: Vec.new<u8>(), sent: Vec.new<u8>(), prime: Vec.new<u8>(), generator: Vec.new<u8>() }
+    match method {
+        "curve25519-sha256" | "curve25519-sha256@libssh.org" => {
+            x.secret = random(32)?
+            x.sent = std.crypto.x25519_public(array32(x.secret.view_of()))[0..32].to_vec()
+        },
+        "ecdh-sha2-nistp256" | "ecdh-sha2-nistp384" | "ecdh-sha2-nistp521" => {
+            let c = curve(curve_name(method))?
+            x.secret = c.secret()?
+            x.sent = c.public(x.secret.view_of())?
+        },
+        "diffie-hellman-group14-sha256" => x.use_group(hex_bytes(GROUP_14)?.view_of(), [2u8])?,
+        "diffie-hellman-group16-sha512" => x.use_group(hex_bytes(GROUP_16)?.view_of(), [2u8])?,
+        "diffie-hellman-group18-sha512" => x.use_group(hex_bytes(GROUP_18)?.view_of(), [2u8])?,
+        "diffie-hellman-group-exchange-sha256" => {},
+        _ => fail broken("unknown key exchange"),
+    }
+    x
+}
+
+fn Exchange.use_group(mut x: Exchange, prime: [u8], generator: [u8]) needs { std.sys.Random } fails { SshError } {
+    x.prime = prime.to_vec()
+    x.generator = generator.to_vec()
+    // 512 bits are twice the strength of the largest group (RFC 4419, section 6.2).
+    x.secret = random(64)?
+    x.sent = trimmed(mod_pow(generator, x.secret.view_of(), prime)?.view_of())
+}
+
+fn trimmed(number: [u8]) -> Vec<u8> {
+    let from: u64 = 0
+    while from < number.len() && number[from] == 0 { from += 1 }
+    number[from..number.len()].to_vec()
+}
+
+fn bit_size(number: [u8]) -> u64 {
+    if number.len() == 0 { return 0 }
+    let bits: u64 = 8 * number.len()
+    let top: u8 = number[0]
+    while top < 128 && bits > 0 {
+        top = top << 1
+        bits -= 1
+    }
+    bits
+}
+
+/// Whether `v` is from 2 to `p - 2`: 1 and p - 1 would give the secret away (RFC 4253, section 8).
+fn between(v: [u8], p: [u8]) -> bool {
+    let k: u64 = (p.len() + 7) / 8
+    if v.len() > p.len() || v.len() == 0 || (v.len() == 1 && v[0] < 2) { return false }
+    let words = words_of(p, k)
+    words[0] = words[0] & ~1u64
+    below(words_of(v, k).view_of(), words.view_of()) == 1
+}
+
+/// The shared number, from what the server sent.
+fn Exchange.finish(x: Exchange, received: [u8]) -> Vec<u8> fails { SshError } {
+    if x.over_prime() {
+        if !between(received, x.prime.view_of()) { fail broken("bad number in the key exchange") }
+        let shared = trimmed(mod_pow(received, x.secret.view_of(), x.prime.view_of())?.view_of())
+        if !between(shared.view_of(), x.prime.view_of()) { fail broken("bad number in the key exchange") }
+        return shared
+    }
+    if x.method.starts_with("curve25519") {
+        if received.len() != 32 { fail broken("bad number in the key exchange") }
+        return try { std.crypto.x25519_shared(array32(x.secret.view_of()), array32(received))?[0..32].to_vec() } catch { _ => fail broken("bad number in the key exchange") }
+    }
+    curve(curve_name(x.method))?.shared(x.secret.view_of(), received)?
+}
+
+/// The exchange hash H.
+fn Exchange.hash(x: Exchange, versions: (str, str), offers: ([u8], [u8]), host_key: [u8], received: [u8], shared: [u8]) -> Vec<u8> {
+    let text = std.bytes.Bytes.new()
+    let (client, server) = versions
+    let (mine, theirs) = offers
+    put_text(mut text, client)
+    put_text(mut text, server)
+    put_string(mut text, mine)
+    put_string(mut text, theirs)
+    put_string(mut text, host_key)
+    if x.over_prime() {
+        if x.method.contains("group-exchange") {
+            text.push_u32_be(GEX_MIN)
+            text.push_u32_be(GEX_WANT)
+            text.push_u32_be(GEX_MAX)
+            put_mpint(mut text, x.prime.view_of())
+            put_mpint(mut text, x.generator.view_of())
+        }
+        put_mpint(mut text, x.sent.view_of())
+        put_mpint(mut text, received)
+    } else {
+        put_string(mut text, x.sent.view_of())
+        put_string(mut text, received)
+    }
+    put_mpint(mut text, shared)
+    kex_hash(x.method).of(text.view_of())
+}
+
+/// `size` bytes of key for the use that `letter` names (RFC 4253, section 7.2).
+fn derive(hash: Hash, shared: [u8], h: [u8], letter: str, session: [u8], size: u64) -> Vec<u8> {
+    let base = std.bytes.Bytes.new()
+    put_mpint(mut base, shared)
+    base.push_bytes(h)
+    let start: u64 = base.len()
+    base.push_str(letter)
+    base.push_bytes(session)
+    let out = hash.of(base.view_of())
+    base.truncate(start)
+    while out.len() < size {
+        base.truncate(start)
+        base.push_bytes(out.view_of())
+        for b in hash.of(base.view_of()) { out.push(b) }
+    }
+    out.view_of()[0..size].to_vec()
+}

@@ -1,0 +1,124 @@
+/// Logging in: RFC 4252, with keyboard-interactive (RFC 4256) and RSA with SHA-2 (RFC 8332).
+namespace ssh
+
+priv fn Client.request(c: Client, user: str, method: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(MSG_AUTH_REQUEST)
+    put_text(mut out, user)
+    put_text(mut out, "ssh-connection")
+    put_text(mut out, method)
+    out
+}
+
+priv fn Client.attempt(mut c: Client, user: str, method: Method) fails { SshError } {
+    if !c.trusted { fail broken("the server's key hasn't been accepted yet") }
+    if c.logged_in { fail broken("already logged in") }
+    c.user = user.clone()
+    c.method = method
+}
+
+/// Asks to come in with nothing; the refusal tells which methods the server takes.
+pub fn Client.login_none(mut c: Client, user: str) needs { std.sys.Random } fails { SshError } {
+    c.attempt(user, .None)?
+    c.post(c.request(user, "none").view_of())?
+}
+
+pub fn Client.login_password(mut c: Client, user: str, password: str) needs { std.sys.Random } fails { SshError } {
+    c.attempt(user, .Password)?
+    let out = c.request(user, "password")
+    put_bool(mut out, false)
+    put_text(mut out, password)
+    c.post(out.view_of())?
+    out.zeroize()
+}
+
+/// Changes an expired password and comes in with the new one.
+pub fn Client.login_new_password(mut c: Client, user: str, old: str, new: str) needs { std.sys.Random } fails { SshError } {
+    c.attempt(user, .Password)?
+    let out = c.request(user, "password")
+    put_bool(mut out, true)
+    put_text(mut out, old)
+    put_text(mut out, new)
+    c.post(out.view_of())?
+    out.zeroize()
+}
+
+pub fn Client.login_key(mut c: Client, user: str, key: PrivateKey) needs { std.sys.Random } fails { SshError } {
+    c.attempt(user, .Key)?
+    let possible = signature_names(key.public.algorithm)
+    let algorithm: str = possible[0].clone()
+    // The best one of those that the server said it takes, if it said so (RFC 8308).
+    for name in possible {
+        if has_name(c.signature_algorithms.view_of(), name) {
+            algorithm = name.clone()
+            break
+        }
+    }
+    let out = c.request(user, "publickey")
+    put_bool(mut out, true)
+    put_text(mut out, algorithm)
+    put_string(mut out, key.public.blob.view_of())
+    let signed = std.bytes.Bytes.new()
+    put_string(mut signed, c.session.view_of())
+    signed.push_bytes(out.view_of())
+    put_string(mut out, key.sign(algorithm, signed.view_of())?.view_of())
+    c.post(out.view_of())?
+}
+
+/// Lets the server ask: the questions come as `Event.Questions`.
+pub fn Client.login_interactive(mut c: Client, user: str) needs { std.sys.Random } fails { SshError } {
+    c.attempt(user, .Interactive)?
+    let out = c.request(user, "keyboard-interactive")
+    put_text(mut out, "")
+    put_text(mut out, "")
+    c.post(out.view_of())?
+}
+
+/// The answers to the last questions, in the same order.
+pub fn Client.answer(mut c: Client, answers: [str]) needs { std.sys.Random } fails { SshError } {
+    if c.method != .Interactive { fail broken("the server hasn't asked anything") }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(MSG_AUTH_ANSWERS)
+    out.push_u32_be(answers.len().to_u32())
+    for one in answers { put_text(mut out, one) }
+    c.post(out.view_of())?
+    out.zeroize()
+}
+
+fn Client.login_message(mut c: Client, kind: u8, m: [u8]) needs { std.sys.Random } fails { SshError } {
+    let at: u64 = 1
+    if kind == MSG_AUTH_BANNER {
+        c.events.push_back(Event.Banner { text: plain_text(get_text(m, mut at)?) })
+        return
+    }
+    // What comes after getting in is ignored (RFC 4252, section 5.3).
+    if c.logged_in { return }
+    if !c.trusted || c.user.is_empty() { fail broken("an answer to nothing") }
+    match kind {
+        MSG_AUTH_SUCCESS => {
+            c.logged_in = true
+            c.events.push_back(Event.LoggedIn)
+        },
+        MSG_AUTH_FAILURE => {
+            let methods = names(get_text(m, mut at)?)
+            c.events.push_back(Event.LoginRefused { methods, partial: get_bool(m, mut at)? })
+        },
+        _ => {
+            if c.method == .Password {
+                c.events.push_back(Event.PasswordExpired { text: plain_text(get_text(m, mut at)?) })
+            } else if c.method == .Interactive {
+                let name = plain_text(get_text(m, mut at)?)
+                let instruction = plain_text(get_text(m, mut at)?)
+                let _ = get_text(m, mut at)?
+                let questions = Vec.new<Question>()
+                for _ in 0..get_u32(m, mut at)? {
+                    let text = plain_text(get_text(m, mut at)?)
+                    questions.push(Question { text, echo: get_bool(m, mut at)? })
+                }
+                c.events.push_back(Event.Questions { name, instruction, questions })
+            } else {
+                fail broken("an answer to nothing")
+            }
+        },
+    }
+}

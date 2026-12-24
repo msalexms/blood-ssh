@@ -1,0 +1,518 @@
+/// The client: a state machine that takes the bytes received and gives the bytes to send, with no
+/// I/O of its own.
+namespace ssh
+
+const MSG_DISCONNECT: u8 = 1
+const MSG_IGNORE: u8 = 2
+const MSG_UNIMPLEMENTED: u8 = 3
+const MSG_DEBUG: u8 = 4
+const MSG_SERVICE_REQUEST: u8 = 5
+const MSG_SERVICE_ACCEPT: u8 = 6
+const MSG_EXT_INFO: u8 = 7
+const MSG_KEXINIT: u8 = 20
+const MSG_NEWKEYS: u8 = 21
+const MSG_KEX_30: u8 = 30
+const MSG_KEX_31: u8 = 31
+const MSG_GEX_INIT: u8 = 32
+const MSG_GEX_REPLY: u8 = 33
+const MSG_GEX_REQUEST: u8 = 34
+const MSG_AUTH_REQUEST: u8 = 50
+const MSG_AUTH_FAILURE: u8 = 51
+const MSG_AUTH_SUCCESS: u8 = 52
+const MSG_AUTH_BANNER: u8 = 53
+const MSG_AUTH_60: u8 = 60
+const MSG_AUTH_ANSWERS: u8 = 61
+
+/// Keys are changed after this many bytes in one direction (RFC 4253, section 9)...
+const REKEY_BYTES: u64 = 1073741824
+/// ...or this many packets (RFC 4344, section 3.1).
+const REKEY_PACKETS: u64 = 2147483648
+
+/// What a client offers and how it presents itself. An empty list means the library's own.
+pub struct Options {
+    /// The software name in the first line, without spaces or hyphens.
+    pub software: str = "BloodSSH_0.1.0"
+    /// Types of the host keys already known for this server, as `ssh-ed25519`: they are asked for
+    /// first, so that a server with several keys shows the one that can be compared.
+    pub known_types: Vec<str> = Vec.new<str>()
+    /// Algorithms separated by commas, the preferred one first.
+    pub kex: str = ""
+    pub host_keys: str = ""
+    pub ciphers: str = ""
+    pub macs: str = ""
+}
+
+/// One question of keyboard-interactive.
+pub struct Question {
+    pub text: str
+    /// Whether what is typed may be seen.
+    pub echo: bool
+}
+
+/// What has happened on the connection.
+pub enum Event {
+    /// The server has proved that it has this key. Compare it with the one known for the server,
+    /// and only then call `trust`: nothing else goes on until then.
+    HostKey { key: PublicKey }
+    /// The server is ready for one of the `login_` calls.
+    Ready
+    /// Text of the server to show before logging in, without control characters.
+    Banner { text: str }
+    LoggedIn
+    /// The last attempt wasn't enough. `partial` is true when it was right but another one of
+    /// `methods` is needed too.
+    LoginRefused { methods: Vec<str>, partial: bool }
+    /// The server asks: call `answer` with as many texts as there are questions.
+    Questions { name: str, instruction: str, questions: Vec<Question> }
+    /// The password is right but has expired: call `login_new_password`.
+    PasswordExpired { text: str }
+    /// A channel that was asked for is open.
+    Opened { channel: u32 }
+    OpenRefused { channel: u32, reason: u32, message: str }
+    Data { channel: u32, bytes: Vec<u8> }
+    /// What the program wrote to its error output.
+    ErrorData { channel: u32, bytes: Vec<u8> }
+    /// The server's answer to `pty`, `shell`, `exec` or `subsystem`.
+    Accepted { channel: u32, request: str }
+    Refused { channel: u32, request: str }
+    ExitStatus { channel: u32, code: u32 }
+    ExitSignal { channel: u32, signal: str, message: str }
+    /// The server won't send more on this channel.
+    Eof { channel: u32 }
+    Closed { channel: u32 }
+    /// The server listens on this port for us.
+    Listening { host: str, port: u32 }
+    ListenRefused { host: str, port: u32 }
+    /// Someone connected to a port the server listens on: a new open channel.
+    Incoming { channel: u32, host: str, port: u32, from_host: str, from_port: u32 }
+    /// A program on the server wants the ssh-agent: a new open channel.
+    Agent { channel: u32 }
+    /// The answer to `ping`.
+    Pong
+}
+
+@derive(std.Eq, std.Copy)
+enum Phase {
+    /// Waiting for the server's version.
+    Version
+    /// The first KEXINIT, or none in progress.
+    Idle
+    /// KEXINIT sent, waiting for the server's.
+    Offered
+    /// Waiting for the server's group.
+    Group
+    /// Waiting for the server's half.
+    Reply
+    /// Waiting for NEWKEYS.
+    NewKeys
+}
+
+@derive(std.Eq, std.Copy)
+enum Method { None, Password, Key, Interactive }
+
+/// Keys agreed on, waiting for the server's NEWKEYS.
+struct Incoming {
+    suite: Suite
+    key: Vec<u8>
+    iv: Vec<u8>
+    mac_key: Vec<u8>
+}
+
+/// An SSH connection seen from the client.
+/// @example
+/// ```blood check
+/// let client = ssh.Client.new(ssh.Options {})?
+/// // Send client.take_output() to the server, give what comes to client.receive(...), and look at
+/// // client.next_event() until it gives nothing.
+/// ```
+pub struct Client {
+    priv options: Options
+    priv version: str
+    priv server_version: str
+    priv input: std.bytes.Bytes
+    priv output: std.bytes.Bytes
+    priv from_us: Link
+    priv from_server: Link
+    priv phase: Phase
+    priv my_offer: Vec<u8>
+    priv server_offer: Vec<u8>
+    priv chosen: Option<Choice>
+    priv exchange: Option<Exchange>
+    priv next_in: Option<Incoming>
+    /// The next packet is a wrong guess of the server, to be dropped.
+    priv drop_next: bool
+    priv strict: bool
+    priv session: Vec<u8>
+    priv host_key: Option<PublicKey>
+    priv trusted: bool
+    /// Messages kept while keys are being changed.
+    priv held: Vec<Vec<u8>>
+    priv signature_algorithms: Vec<str>
+    priv user: str
+    priv method: Method
+    priv logged_in: bool
+    priv events: std.VecDeque<Event>
+    priv ended: bool
+    priv channels: Vec<Channel>
+    priv next_channel: u32
+    /// Global requests waiting for their answer, in order.
+    priv asked: std.VecDeque<Asked>
+    priv listening: Vec<(str, u32)>
+}
+
+/// A connection that starts: its first bytes are already in the output.
+pub fn Client.new(move options: Options) -> Client needs { std.sys.Random } fails { SshError } {
+    let version: str = "SSH-2.0-${options.software}"
+    let c = Client {
+        options
+        version
+        server_version: ""
+        input: std.bytes.Bytes.new()
+        output: std.bytes.Bytes.new()
+        from_us: Link.new()
+        from_server: Link.new()
+        phase: .Version
+        my_offer: Vec.new<u8>()
+        server_offer: Vec.new<u8>()
+        chosen: .None
+        exchange: .None
+        next_in: .None
+        drop_next: false
+        strict: false
+        session: Vec.new<u8>()
+        host_key: .None
+        trusted: false
+        held: Vec.new<Vec<u8>>()
+        signature_algorithms: Vec.new<str>()
+        user: ""
+        method: .None
+        logged_in: false
+        events: std.VecDeque.new<Event>()
+        ended: false
+        channels: Vec.new<Channel>()
+        next_channel: 0
+        asked: std.VecDeque.new<Asked>()
+        listening: Vec.new<(str, u32)>()
+    }
+    c.output.push_str(c.version)
+    c.output.push_str("\r\n")
+    c
+}
+
+/// What there is to send to the server, and leaves nothing.
+pub fn Client.take_output(mut c: Client) -> Vec<u8> {
+    let out = c.output.view_of().to_vec()
+    c.output.clear()
+    out
+}
+
+/// The oldest event not yet taken.
+pub fn Client.next_event(mut c: Client) -> Option<Event> needs { std.sys.Random } fails { SshError } {
+    let .Some(event) = c.events.pop_front() else { return .None }
+    match event {
+        .Data { channel, bytes } | .ErrorData { channel, bytes } => c.consumed(channel, bytes.len())?,
+        _ => {},
+    }
+    .Some(event)
+}
+
+/// The line with which the server presented itself.
+pub fn Client.server(c: Client) -> str { c.server_version.clone() }
+
+/// The algorithms in use, for showing: key exchange, host key, cipher and MAC.
+pub fn Client.algorithms(c: Client) -> Vec<str> {
+    match c.chosen {
+        .Some(chosen) => [chosen.kex.clone(), chosen.key.clone(), chosen.cipher_out.clone(), chosen.mac_out.clone()].to_vec(),
+        .None => Vec.new<str>(),
+    }
+}
+
+/// The hash that identifies the connection.
+pub fn Client.session_id(c: Client) -> Vec<u8> { c.session.clone() }
+
+pub fn Client.is_logged_in(c: Client) -> bool { c.logged_in }
+
+/// Takes bytes received from the server. When it fails the connection is over: send what is left in
+/// the output and close.
+pub fn Client.receive(mut c: Client, data: [u8]) needs { std.sys.Random } fails { SshError } {
+    if c.ended { fail broken("the connection is over") }
+    c.input.push_bytes(data)
+    try { c.advance()? } catch {
+        SshError.Disconnected { code, message } => {
+            c.ended = true
+            fail SshError.Disconnected { code, message }
+        },
+        SshError.NoCommon { what } => fail c.over(3, SshError.NoCommon { what }),
+        SshError.HostKey { message } => fail c.over(9, SshError.HostKey { message }),
+        other => fail c.over(2, other),
+    }
+}
+
+priv fn Client.over(mut c: Client, reason: u32, move error: SshError) -> SshError needs { std.sys.Random } {
+    let _ = try {
+        c.disconnect(reason, "")?
+        true
+    } catch { _ => false }
+    error
+}
+
+/// Says goodbye: nothing more can be sent after it. 11 is the reason for a normal end.
+pub fn Client.disconnect(mut c: Client, reason: u32, message: str) needs { std.sys.Random } fails { SshError } {
+    if c.ended { return }
+    c.ended = true
+    let out = std.bytes.Bytes.new()
+    out.push_byte(MSG_DISCONNECT)
+    out.push_u32_be(reason)
+    put_text(mut out, message)
+    put_text(mut out, "")
+    c.from_us.seal(out.view_of(), mut c.output)?
+}
+
+priv fn Client.advance(mut c: Client) needs { std.sys.Random } fails { SshError } {
+    if c.phase == .Version && !c.read_version()? { return }
+    while !c.ended {
+        let .Some(message) = c.from_server.open(mut c.input)? else { break }
+        c.handle(message.view_of())?
+    }
+    c.rekey_if_due()?
+}
+
+/// Reads the lines before the version and the version itself (RFC 4253, section 4.2).
+priv fn Client.read_version(mut c: Client) -> bool needs { std.sys.Random } fails { SshError } {
+    loop {
+        let end: u64 = 0
+        let have: u64 = c.input.len()
+        while end < have && c.input.byte(end) != 10 { end += 1 }
+        if end > 8192 { fail broken("it isn't an SSH server") }
+        if end == have { return false }
+        let size: u64 = if end > 0 && c.input.byte(end - 1) == 13 { end - 1 } else { end }
+        let line = std.text.from_utf8_lossy(c.input.view_range(0, size))
+        c.input.consume(end + 1)
+        if line.starts_with("SSH-") {
+            if !line.starts_with("SSH-2.0-") && !line.starts_with("SSH-1.99-") { fail broken("the server speaks another version of SSH: $line") }
+            c.server_version = line
+            c.offer()?
+            return true
+        }
+        if line.starts_with("HTTP/") { fail broken("it isn't an SSH server") }
+    }
+}
+
+priv fn or_own(given: str, own: str) -> str { if given.is_empty() { own.clone() } else { given.clone() } }
+
+/// The host key algorithms, those of the known keys first.
+priv fn Client.key_names(c: Client) -> str {
+    let all = names(or_own(c.options.host_keys, KEY_NAMES))
+    let first = Vec.new<str>()
+    let rest = Vec.new<str>()
+    for name in all {
+        let known: bool = false
+        for one in c.options.known_types { if has_name(signature_names(one).view_of(), name) { known = true } }
+        if known { first.push(name.clone()) } else { rest.push(name.clone()) }
+    }
+    for name in rest { first.push(name.clone()) }
+    joined(first.view_of())
+}
+
+priv fn Client.offer(mut c: Client) needs { std.sys.Random } fails { SshError } {
+    let kex = or_own(c.options.kex, KEX_NAMES)
+    if c.session.is_empty() { kex.push(",ext-info-c,kex-strict-c-v00@openssh.com") }
+    c.my_offer = offer_message(kex, c.key_names(), or_own(c.options.ciphers, CIPHER_NAMES), or_own(c.options.macs, MAC_NAMES))?
+    c.phase = .Offered
+    c.from_us.seal(c.my_offer.view_of(), mut c.output)?
+}
+
+/// Changes the keys now, as is worth doing every hour or so on a long connection.
+pub fn Client.rekey(mut c: Client) needs { std.sys.Random } fails { SshError } {
+    if c.phase == .Idle && !c.ended && !c.session.is_empty() { c.offer()? }
+}
+
+priv fn Client.rekey_if_due(mut c: Client) needs { std.sys.Random } fails { SshError } {
+    if c.from_us.bytes >= REKEY_BYTES || c.from_server.bytes >= REKEY_BYTES || c.from_us.packets >= REKEY_PACKETS || c.from_server.packets >= REKEY_PACKETS { c.rekey()? }
+}
+
+/// Sends a message, or keeps it while the keys are being changed (RFC 4253, section 7.1).
+fn Client.post(mut c: Client, message: [u8]) needs { std.sys.Random } fails { SshError } {
+    if c.ended { return }
+    if c.phase != .Idle && (message[0] >= 50 || message[0] == MSG_SERVICE_REQUEST) {
+        c.held.push(message.to_vec())
+        return
+    }
+    c.from_us.seal(message, mut c.output)?
+}
+
+priv fn Client.handle(mut c: Client, m: [u8]) needs { std.sys.Random } fails { SshError } {
+    if m.len() == 0 { fail broken("empty message") }
+    let kind: u8 = m[0]
+    let first: bool = c.session.is_empty()
+    if c.phase != .Idle && kind >= 20 && kind < 50 && c.drop_next && kind != MSG_KEXINIT {
+        c.drop_next = false
+        return
+    }
+    // With strict key exchange nothing else may come before the first keys.
+    if first && c.strict && (kind < 20 || kind >= 50) && kind != MSG_DISCONNECT { fail broken("unexpected message during the key exchange") }
+    if first && kind >= 50 { fail broken("unexpected message during the key exchange") }
+    match kind {
+        MSG_DISCONNECT => {
+            let at: u64 = 1
+            let code = get_u32(m, mut at)?
+            fail SshError.Disconnected { code, message: plain_text(get_text(m, mut at)?) }
+        },
+        MSG_IGNORE | MSG_DEBUG | MSG_UNIMPLEMENTED => {},
+        MSG_EXT_INFO => c.extensions(m)?,
+        MSG_KEXINIT => c.server_offered(m)?,
+        MSG_NEWKEYS => c.server_changed()?,
+        MSG_KEX_31 => {
+            if c.phase == .Group { c.server_group(m)? } else { c.server_replied(m, MSG_KEX_31)? }
+        },
+        MSG_GEX_REPLY => c.server_replied(m, MSG_GEX_REPLY)?,
+        MSG_SERVICE_ACCEPT => {
+            if !c.trusted || c.logged_in { fail broken("unexpected service") }
+            c.events.push_back(Event.Ready)
+        },
+        MSG_AUTH_FAILURE | MSG_AUTH_SUCCESS | MSG_AUTH_BANNER | MSG_AUTH_60 => c.login_message(kind, m)?,
+        _ => {
+            if kind >= 80 && kind <= 100 && c.logged_in {
+                c.connection_message(kind, m)?
+            } else {
+                c.unimplemented()?
+            }
+        },
+    }
+}
+
+fn Client.unimplemented(mut c: Client) needs { std.sys.Random } fails { SshError } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(MSG_UNIMPLEMENTED)
+    out.push_u32_be(c.from_server.seq.wrapping_sub(1))
+    c.post(out.view_of())?
+}
+
+/// RFC 8308: of what the server says, only the signature algorithms matter to a client.
+priv fn Client.extensions(mut c: Client, m: [u8]) fails { SshError } {
+    let at: u64 = 1
+    let count = get_u32(m, mut at)?
+    for _ in 0..count {
+        let name = get_text(m, mut at)?
+        let value = get_text(m, mut at)?
+        if name == "server-sig-algs" { c.signature_algorithms = names(value) }
+    }
+}
+
+priv fn Client.server_offered(mut c: Client, m: [u8]) needs { std.sys.Random } fails { SshError } {
+    if c.phase == .Idle { c.offer()? }
+    if c.phase != .Offered { fail broken("key exchange out of order") }
+    let server = read_offer(m)?
+    if c.session.is_empty() && has_name(server.kex.view_of(), "kex-strict-s-v00@openssh.com") {
+        c.strict = true
+        if c.from_server.seq != 1 { fail broken("unexpected message before the key exchange") }
+    }
+    let mine = read_offer(c.my_offer.view_of())?
+    let choice = choose_all(joined(mine.kex.view_of()), joined(mine.keys.view_of()), joined(mine.ciphers_out.view_of()), joined(mine.macs_out.view_of()), server)?
+    c.drop_next = server.guess && (server.kex.is_empty() || server.keys.is_empty() || mine.kex[0] != server.kex[0] || mine.keys[0] != server.keys[0])
+    c.server_offer = m.to_vec()
+    let x = begin_exchange(choice.kex)?
+    c.chosen = .Some(choice)
+    let out = std.bytes.Bytes.new()
+    if x.method.contains("group-exchange") {
+        out.push_byte(MSG_GEX_REQUEST)
+        out.push_u32_be(GEX_MIN)
+        out.push_u32_be(GEX_WANT)
+        out.push_u32_be(GEX_MAX)
+        c.phase = .Group
+    } else {
+        out.push_byte(MSG_KEX_30)
+        if x.over_prime() { put_mpint(mut out, x.sent.view_of()) } else { put_string(mut out, x.sent.view_of()) }
+        c.phase = .Reply
+    }
+    c.exchange = .Some(x)
+    c.from_us.seal(out.view_of(), mut c.output)?
+}
+
+priv fn Client.server_group(mut c: Client, m: [u8]) needs { std.sys.Random } fails { SshError } {
+    let at: u64 = 1
+    let prime = get_mpint(m, mut at)?
+    let generator = get_mpint(m, mut at)?
+    let bits: u64 = bit_size(prime.view_of())
+    if bits < GEX_MIN.to_u64() || bits > GEX_MAX.to_u64() || !between(generator.view_of(), prime.view_of()) { fail broken("the server's group isn't valid") }
+    let .Some(x) = std.mem.replace(mut c.exchange, .None) else { fail broken("key exchange out of order") }
+    x.use_group(prime.view_of(), generator.view_of())?
+    let out = std.bytes.Bytes.new()
+    out.push_byte(MSG_GEX_INIT)
+    put_mpint(mut out, x.sent.view_of())
+    c.exchange = .Some(x)
+    c.phase = .Reply
+    c.from_us.seal(out.view_of(), mut c.output)?
+}
+
+priv fn Client.server_replied(mut c: Client, m: [u8], kind: u8) needs { std.sys.Random } fails { SshError } {
+    let .Some(x) = std.mem.replace(mut c.exchange, .None) else { fail broken("key exchange out of order") }
+    let .Some(choice) = c.chosen.clone() else { fail broken("key exchange out of order") }
+    if c.phase != .Reply || (kind == MSG_GEX_REPLY) != x.method.contains("group-exchange") { fail broken("key exchange out of order") }
+    let at: u64 = 1
+    let blob = get_string(m, mut at)?
+    let received = if x.over_prime() { get_mpint(m, mut at)? } else { get_string(m, mut at)? }
+    let signature = get_string(m, mut at)?
+    let shared = x.finish(received.view_of())?
+    let h = x.hash((c.version.clone(), c.server_version.clone()), (c.my_offer.view_of(), c.server_offer.view_of()), blob.view_of(), received.view_of(), shared.view_of())
+    let key = try { PublicKey.parse(blob.view_of())? } catch { _ => fail SshError.HostKey { message: "the server's key isn't valid" } }
+    if !key.verify(choice.key, h.view_of(), signature.view_of()) { fail SshError.HostKey { message: "the server hasn't proved that the key is its own" } }
+    let first: bool = c.session.is_empty()
+    if first { c.session = h.clone() }
+    let .Some(out_suite) = suite(choice.cipher_out, choice.mac_out) else { fail broken("unknown cipher") }
+    let .Some(in_suite) = suite(choice.cipher_in, choice.mac_in) else { fail broken("unknown cipher") }
+    let hash = kex_hash(x.method)
+    let k: [u8] = shared.view_of()
+    let id: [u8] = c.session.view_of()
+    let iv_out = derive(hash, k, h.view_of(), "A", id, out_suite.iv)
+    let iv_in = derive(hash, k, h.view_of(), "B", id, in_suite.iv)
+    let key_out = derive(hash, k, h.view_of(), "C", id, out_suite.key)
+    let key_in = derive(hash, k, h.view_of(), "D", id, in_suite.key)
+    let mac_out = derive(hash, k, h.view_of(), "E", id, out_suite.mac_key)
+    let mac_in = derive(hash, k, h.view_of(), "F", id, in_suite.mac_key)
+    c.from_us.seal([MSG_NEWKEYS], mut c.output)?
+    c.from_us.change(out_suite, key_out.view_of(), iv_out.view_of(), mac_out.view_of())?
+    if c.strict { c.from_us.seq = 0 }
+    c.next_in = .Some(Incoming { suite: in_suite, key: key_in, iv: iv_in, mac_key: mac_in })
+    c.phase = .NewKeys
+    match c.host_key {
+        .Some(before) => {
+            if before.blob != key.blob { fail SshError.HostKey { message: "the server changed its key in the middle of the connection" } }
+        },
+        .None => {},
+    }
+    c.host_key = .Some(key)
+}
+
+priv fn Client.server_changed(mut c: Client) needs { std.sys.Random } fails { SshError } {
+    let .Some(keys) = std.mem.replace(mut c.next_in, .None) else { fail broken("key exchange out of order") }
+    if c.phase != .NewKeys { fail broken("key exchange out of order") }
+    c.from_server.change(keys.suite, keys.key.view_of(), keys.iv.view_of(), keys.mac_key.view_of())?
+    if c.strict { c.from_server.seq = 0 }
+    c.phase = .Idle
+    c.drop_next = false
+    if !c.trusted {
+        if c.host_key is .Some(key) { c.events.push_back(Event.HostKey { key: key.clone() }) }
+    }
+    let waiting = std.mem.replace(mut c.held, Vec.new<Vec<u8>>())
+    for message in waiting { c.post(message.view_of())? }
+}
+
+/// Accepts the server's key, after `Event.HostKey`, and goes on to log in.
+pub fn Client.trust(mut c: Client) needs { std.sys.Random } fails { SshError } {
+    if c.trusted || c.host_key is .None || c.ended { return }
+    c.trusted = true
+    let out = std.bytes.Bytes.new()
+    out.push_byte(MSG_SERVICE_REQUEST)
+    put_text(mut out, "ssh-userauth")
+    c.post(out.view_of())?
+}
+
+/// Without control characters, that could do things to a terminal (RFC 4251, section 9.2).
+fn plain_text(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(text) {
+        if (b >= 32 && b != 127) || b == 10 || b == 9 { out.push_byte(b) }
+    }
+    out.into_str_lossy()
+}
