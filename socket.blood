@@ -1,0 +1,20 @@
+/// The socket under a connection, for programs that don't bring their own.
+namespace ssh
+
+/// Connects to `host`, a name or an address, trying each of its addresses.
+pub fn dial(host: str, port: u32, timeout_ms: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { SshError } {
+    if port == 0 || port > 65535 { fail SshError.Transport { message: "bad port $port" } }
+    let addresses = try { std.sys.Dns.resolve(host)? } catch { _ => fail SshError.Transport { message: "there is no machine called $host" } }
+    let why: str = "there is no machine called $host"
+    let limit = std.os.Timespec { sec: (timeout_ms / 1000).to_i64(), nsec: (timeout_ms % 1000 * 1000000).to_i64() }
+    for text in addresses {
+        let ip = try { std.sys.IpAddr.parse(text)? } catch { _ => continue }
+        return try { std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, port.to_u16()), .Some(limit))? } catch {
+            std.sys.IoError { kind, .. } => {
+                why = "$host doesn't answer at port $port: ${kind.message()}"
+                continue
+            },
+        }
+    }
+    fail SshError.Transport { message: why }
+}

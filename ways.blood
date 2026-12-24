@@ -1,0 +1,87 @@
+/// Trying what one has, in order, until the server lets in.
+namespace ssh
+
+pub enum Way {
+    Key { key: PrivateKey }
+    Password { password: str }
+}
+
+/// A login in progress. Call `start` at `Event.Ready`, `refused` at `Event.LoginRefused` and
+/// `asked` at `Event.Questions`.
+pub struct Login {
+    user: str
+    ways: Vec<Way>
+    /// The way being tried, and whether it is by keyboard-interactive.
+    at: u64
+    by_questions: bool
+    rounds: u64
+}
+
+pub fn Login.new(user: str, move ways: Vec<Way>) -> Login { Login { user: user.clone(), ways, at: 0, by_questions: false, rounds: 0 } }
+
+/// The first attempt. With no ways it asks the server which methods it takes.
+pub fn Login.start(mut l: Login, mut c: Client) needs { std.sys.Random } fails { SshError } {
+    if l.ways.is_empty() { c.login_none(l.user)? } else { l.go(mut c)? }
+}
+
+priv fn Login.go(mut l: Login, mut c: Client) needs { std.sys.Random } fails { SshError } {
+    match l.ways[l.at] {
+        .Key { key } => c.login_key(l.user, key)?,
+        .Password { password } => {
+            if l.by_questions { c.login_interactive(l.user)? } else { c.login_password(l.user, password)? }
+        },
+    }
+}
+
+/// Tries the next way that the server takes. False when there is none left: ask the person, `add`
+/// what they say and call this again.
+pub fn Login.refused(mut l: Login, mut c: Client, methods: [str]) -> bool needs { std.sys.Random } fails { SshError } {
+    // A password is also given as an answer, for servers that only ask questions.
+    if l.at < l.ways.len() && !l.by_questions && l.ways[l.at] is .Password { .. } && has_name(methods, "keyboard-interactive") {
+        l.by_questions = true
+        l.rounds = 0
+        l.go(mut c)?
+        return true
+    }
+    if l.at < l.ways.len() { l.at += 1 }
+    l.by_questions = false
+    while l.at < l.ways.len() {
+        let possible: bool = match l.ways[l.at] {
+            .Key { .. } => has_name(methods, "publickey"),
+            .Password { .. } => {
+                l.by_questions = !has_name(methods, "password")
+                !l.by_questions || has_name(methods, "keyboard-interactive")
+            },
+        }
+        if possible {
+            l.rounds = 0
+            l.go(mut c)?
+            return true
+        }
+        l.at += 1
+        l.by_questions = false
+    }
+    false
+}
+
+/// Adds one more thing to try.
+pub fn Login.add(mut l: Login, move way: Way) { l.ways.push(way) }
+
+/// Answers a question for the password. False when it isn't that: show the questions to the person
+/// and call `Client.answer`. A code of one use is never answered with the password, which could
+/// lock the account.
+pub fn Login.asked(mut l: Login, mut c: Client, questions: [Question]) -> bool needs { std.sys.Random } fails { SshError } {
+    if questions.len() == 0 {
+        c.answer([])?
+        return true
+    }
+    if !l.by_questions || l.at >= l.ways.len() || l.rounds > 0 || questions.len() != 1 || !asks_password(questions[0]) { return false }
+    l.rounds += 1
+    if l.ways[l.at] is .Password { password } { c.answer([password.clone()])? }
+    true
+}
+
+priv fn asks_password(q: Question) -> bool {
+    let text = std.text.ascii_lower_str(q.text)
+    !q.echo && (text.contains("pass") || text.contains("contrase") || text.contains("mot de") || text.contains("kennwort") || text.contains("clave"))
+}

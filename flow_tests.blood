@@ -1,0 +1,69 @@
+/// The state machine against servers that don't behave.
+namespace ssh
+
+priv fn read_hex(text: str) -> std.bytes.Bytes fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    let _ = out.push_hex_decoded(text)?
+    out
+}
+
+/// A client that has got this from the server, in clear text packets.
+priv fn after(first: str, messages: [str]) -> Client needs { std.sys.Random } fails { SshError, std.Malformed } {
+    let c = Client.new(Options {})?
+    let wire = std.bytes.Bytes.new()
+    wire.push_str(first)
+    let server = Link.new()
+    for m in messages { server.seal(read_hex(m)?.view_of(), mut wire)? }
+    c.receive(wire.view_of())?
+    c
+}
+
+priv fn refuses(first: str, messages: [str]) -> str needs { std.sys.Random } {
+    try {
+        let _ = after(first, messages)?
+        ""
+    } catch {
+        SshError.Protocol { message } => message,
+        SshError.NoCommon { what } => what,
+        SshError.Disconnected { message, .. } => message,
+        std.Malformed { .. } => "malformed",
+        _ => "other",
+    }
+}
+
+priv fn hello(kex: str, strict: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(20)
+    for _ in 0..16u64 { out.push_byte(7) }
+    put_text(mut out, if strict { "$kex,kex-strict-s-v00@openssh.com" } else { kex })
+    for list in ["ssh-ed25519", "aes256-ctr", "aes256-ctr", "hmac-sha2-256", "hmac-sha2-256", "none", "none", "", ""] { put_text(mut out, list) }
+    for _ in 0..5u64 { out.push_byte(0) }
+    hex(out.view_of())
+}
+
+test "a server that doesn't follow the protocol is refused" { provide { std.sys.Random.Fixed } { bad_servers()? } }
+
+priv fn bad_servers() needs { std.sys.Random } fails { SshError, std.Malformed } {
+    let v: str = "SSH-2.0-test\r\n"
+    let good = hello("curve25519-sha256", false)
+    let strict = hello("curve25519-sha256", true)
+    assert refuses("a line before\r\n$v", [good.clone()]) == ""
+    assert refuses("SSH-1.99-old\n", [good.clone()]) == ""
+    assert refuses("SSH-1.5-older\r\n", []).contains("another version")
+    assert refuses("HTTP/1.1 400 Bad Request\r\n", []).contains("isn't an SSH server")
+    assert refuses(v, [hello("diffie-hellman-group1-sha1", false)]).contains("key exchange")
+    // SSH_MSG_IGNORE is allowed between messages, but not with strict key exchange: Terrapin.
+    let ignore: str = "0200000000"
+    assert refuses(v, [ignore.clone(), good.clone()]) == ""
+    assert refuses(v, [ignore.clone(), strict.clone()]) != ""
+    assert refuses(v, [strict.clone(), ignore.clone()]) != ""
+    assert refuses(v, [good.clone(), ignore.clone()]) == ""
+    // Out of order: keys before the exchange, a login before the keys, two exchanges at once.
+    assert refuses(v, ["15"]) != ""
+    assert refuses(v, [good.clone(), "15"]) != ""
+    assert refuses(v, [good.clone(), "34"]) != ""
+    assert refuses(v, [good.clone(), good.clone()]) != ""
+    assert refuses(v, [good.clone(), "1f0000000100"]) != ""
+    // The reason of a goodbye comes without control characters.
+    assert refuses(v, ["010000000b00000004621b796500000000"]) == "bye"
+}

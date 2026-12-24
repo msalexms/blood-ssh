@@ -1,0 +1,81 @@
+/// Reaching a server through others (`ssh -J`): each connection travels inside a channel of the
+/// one before, so the machines in the middle see only encrypted bytes.
+namespace ssh
+
+/// One server on the way.
+pub struct Target {
+    pub host: str
+    pub port: u32
+    pub options: Options
+}
+
+/// One or more connections, one inside another. The first one is the one with a socket.
+pub struct Route {
+    /// The connection to each server reached so far; events tell theirs by its place here.
+    pub clients: Vec<Client>
+    priv targets: Vec<Target>
+    /// The channel of each client that carries the next one.
+    priv carriers: Vec<u32>
+}
+
+/// `targets` in the order they are reached: the caller connects a socket to the first one.
+pub fn Route.new(move targets: Vec<Target>) -> Route needs { std.sys.Random } fails { SshError } requires targets.len() > 0 {
+    let clients = Vec.new<Client>()
+    clients.push(Client.new(targets[0].options.clone())?)
+    Route { clients, targets, carriers: Vec.new<u32>() }
+}
+
+/// The place of the server that all this is for. Its client exists once the others are passed.
+pub fn Route.last(r: Route) -> u64 { r.targets.len() - 1 }
+
+/// Takes what came from the socket.
+pub fn Route.receive(mut r: Route, data: [u8]) needs { std.sys.Random } fails { SshError } { r.clients[0].receive(data)? }
+
+/// What there is to send to the socket.
+pub fn Route.take_output(mut r: Route) -> Vec<u8> needs { std.sys.Random } fails { SshError } {
+    for n in 0..r.clients.len() - 1 {
+        let i: u64 = r.clients.len() - 1 - n
+        let out = r.clients[i].take_output()
+        if out.len() > 0 { r.clients[i - 1].send(r.carriers[i - 1], out.view_of())? }
+    }
+    r.clients[0].take_output()
+}
+
+/// How much waits somewhere on the way because a server isn't taking it yet.
+pub fn Route.waiting(r: Route, channel: u32) -> u64 {
+    let last: u64 = r.clients.len() - 1
+    let total: u64 = r.clients[last].waiting(channel)
+    for i in 0..last { total += r.clients[i].waiting(r.carriers[i]) }
+    total
+}
+
+/// The next event and the place of its client.
+pub fn Route.next_event(mut r: Route) -> Option<(u64, Event)> needs { std.sys.Random } fails { SshError } {
+    let i: u64 = 0
+    while i < r.clients.len() {
+        let .Some(event) = r.clients[i].next_event()? else {
+            i += 1
+            continue
+        }
+        if i + 1 == r.targets.len() { return .Some((i, event)) }
+        let next: str = r.targets[i + 1].host.clone()
+        let carrier: Option<u32> = if i < r.carriers.len() { .Some(r.carriers[i]) } else { .None }
+        match event {
+            .LoggedIn => {
+                let port: u32 = r.targets[i + 1].port
+                r.carriers.push(r.clients[i].open_direct(next, port, "127.0.0.1", 0)?)
+                return .Some((i, Event.LoggedIn))
+            },
+            .Opened { channel } => {
+                if carrier == .Some(channel) { r.clients.push(Client.new(r.targets[i + 1].options.clone())?) }
+            },
+            .OpenRefused { message, .. } => fail SshError.Transport { message: "${r.targets[i].host} can't reach $next: $message" },
+            .Data { channel, bytes } => {
+                if carrier == .Some(channel) && i + 1 < r.clients.len() { r.clients[i + 1].receive(bytes.view_of())? }
+            },
+            .Eof { .. } | .Closed { .. } => fail SshError.Transport { message: "${r.targets[i].host} lost the connection to $next" },
+            other => return .Some((i, other)),
+        }
+    }
+    .None
+}
