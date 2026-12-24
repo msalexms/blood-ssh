@@ -1,0 +1,309 @@
+/// The curves P-256, P-384 and P-521 (NIST SP 800-186) for ECDH and ECDSA, as RFC 5656 uses them.
+/// One set of formulas for every point (Renes, Costello and Batina, 2015, algorithm 4), so there
+/// are no special cases to branch on.
+namespace ssh
+
+@derive(std.Eq, std.Copy)
+enum Hash { Sha1, Sha256, Sha384, Sha512 }
+
+fn Hash.of(h: Hash, data: [u8]) -> Vec<u8> {
+    match h {
+        .Sha1 => std.crypto.sha1(data)[0..20].to_vec(),
+        .Sha256 => std.crypto.sha256(data)[0..32].to_vec(),
+        .Sha384 => std.crypto.sha384(data)[0..48].to_vec(),
+        .Sha512 => std.crypto.sha512(data)[0..64].to_vec(),
+    }
+}
+
+fn Hash.hmac(h: Hash, key: [u8], data: [u8]) -> Vec<u8> {
+    match h {
+        .Sha1 => std.crypto.hmac_sha1(key, data)[0..20].to_vec(),
+        .Sha256 => std.crypto.hmac_sha256(key, data)[0..32].to_vec(),
+        .Sha384 => std.crypto.hmac_sha384(key, data)[0..48].to_vec(),
+        .Sha512 => std.crypto.hmac_sha512(key, data)[0..64].to_vec(),
+    }
+}
+
+struct Curve {
+    name: str
+    p: Mod
+    n: Mod
+    b: Vec<u64>
+    g: Point
+    /// Bytes of a coordinate and of a private number.
+    size: u64
+    order: Vec<u8>
+    hash: Hash
+}
+
+/// A point in projective coordinates, in Montgomery form.
+struct Point {
+    x: Vec<u64>
+    y: Vec<u64>
+    z: Vec<u64>
+}
+
+fn hex_bytes(text: str) -> Vec<u8> fails { SshError } {
+    let out = std.bytes.Bytes.new()
+    let _ = try { out.push_hex_decoded(text)? } catch { _ => fail broken("bad hexadecimal") }
+    out.into_vec()
+}
+
+/// The curve called `nistp256`, `nistp384` or `nistp521`.
+fn curve(name: str) -> Curve fails { SshError } {
+    let (p, n, b, x, y, hash) = match name {
+        "nistp256" => (P256_P, P256_N, P256_B, P256_X, P256_Y, Hash.Sha256),
+        "nistp384" => (P384_P, P384_N, P384_B, P384_X, P384_Y, Hash.Sha384),
+        "nistp521" => (P521_P, P521_N, P521_B, P521_X, P521_Y, Hash.Sha512),
+        _ => fail broken("unknown curve"),
+    }
+    let field = Mod.new(hex_bytes(p)?.view_of())?
+    let order = hex_bytes(n)?
+    let b_in = field.constant(b)?
+    let g = Point { x: field.constant(x)?, y: field.constant(y)?, z: field.constant("01")? }
+    let scalars = Mod.new(order.view_of())?
+    Curve { name: name.clone(), p: field, n: scalars, b: b_in, g, size: order.len(), order, hash }
+}
+
+priv fn Mod.constant(m: Mod, text: str) -> Vec<u64> fails { SshError } {
+    m.enter(words_of(hex_bytes(text)?.view_of(), m.n.len()).view_of())
+}
+
+/// `(a + b) (d + e) - (s + t)`
+priv fn Mod.cross(m: Mod, a: [u64], b: [u64], d: [u64], e: [u64], s: [u64], t: [u64]) -> Vec<u64> {
+    let left = m.add(a, b)
+    let right = m.add(d, e)
+    let whole = m.mul(left.view_of(), right.view_of())
+    let both = m.add(s, t)
+    m.sub(whole.view_of(), both.view_of())
+}
+
+priv fn Mod.triple(m: Mod, a: [u64]) -> Vec<u64> {
+    let two = m.add(a, a)
+    m.add(two.view_of(), a)
+}
+
+/// `p + q`, whatever they are.
+fn Curve.add(c: Curve, p: Point, q: Point) -> Point {
+    let m: Mod = c.p
+    let t0 = m.mul(p.x.view_of(), q.x.view_of())
+    let t1 = m.mul(p.y.view_of(), q.y.view_of())
+    let t2 = m.mul(p.z.view_of(), q.z.view_of())
+    let t3 = m.cross(p.x.view_of(), p.y.view_of(), q.x.view_of(), q.y.view_of(), t0.view_of(), t1.view_of())
+    let t4 = m.cross(p.y.view_of(), p.z.view_of(), q.y.view_of(), q.z.view_of(), t1.view_of(), t2.view_of())
+    let y3 = m.cross(p.x.view_of(), p.z.view_of(), q.x.view_of(), q.z.view_of(), t0.view_of(), t2.view_of())
+    let z3 = m.mul(c.b.view_of(), t2.view_of())
+    let x3 = m.triple(m.sub(y3.view_of(), z3.view_of()).view_of())
+    z3 = m.sub(t1.view_of(), x3.view_of())
+    x3 = m.add(t1.view_of(), x3.view_of())
+    y3 = m.mul(c.b.view_of(), y3.view_of())
+    t2 = m.triple(t2.view_of())
+    y3 = m.sub(y3.view_of(), t2.view_of())
+    y3 = m.triple(m.sub(y3.view_of(), t0.view_of()).view_of())
+    t0 = m.sub(m.triple(t0.view_of()).view_of(), t2.view_of())
+    t1 = m.mul(t4.view_of(), y3.view_of())
+    t2 = m.mul(t0.view_of(), y3.view_of())
+    y3 = m.add(m.mul(x3.view_of(), z3.view_of()).view_of(), t2.view_of())
+    x3 = m.sub(m.mul(t3.view_of(), x3.view_of()).view_of(), t1.view_of())
+    z3 = m.add(m.mul(t4.view_of(), z3.view_of()).view_of(), m.mul(t3.view_of(), t0.view_of()).view_of())
+    Point { x: x3, y: y3, z: z3 }
+}
+
+/// `k` times `p`, `k` in big-endian bytes: a Montgomery ladder, the same steps for every `k`.
+fn Curve.times(c: Curve, k: [u8], p: Point) -> Point {
+    let size: u64 = c.p.n.len()
+    let one = zeros(size)
+    one[0] = 1
+    let low = Point { x: zeros(size), y: c.p.enter(one.view_of()), z: zeros(size) }
+    let high = p.clone()
+    for i in 0..8 * k.len() {
+        let bit: u64 = ((k[i / 8] >> (7 - i % 8).to_u8()) & 1).to_u64()
+        let sum = c.add(low, high)
+        let twice = c.add(pick(bit, high, low), pick(bit, high, low))
+        low = pick(bit, sum, twice)
+        high = pick(bit, twice, sum)
+    }
+    low
+}
+
+priv fn pick(bit: u64, a: Point, b: Point) -> Point {
+    Point {
+        x: choose(bit, a.x.view_of(), b.x.view_of())
+        y: choose(bit, a.y.view_of(), b.y.view_of())
+        z: choose(bit, a.z.view_of(), b.z.view_of())
+    }
+}
+
+/// `1/a`, both in Montgomery form, as `a^(m-2)`.
+priv fn inverse(m: Mod, a: [u64]) -> Vec<u64> {
+    let two = zeros(m.n.len())
+    two[0] = 2
+    let less = zeros(m.n.len())
+    let _ = sub_words(mut less, m.n.view_of(), two.view_of())
+    m.pow(a, bytes_of(less.view_of(), 8 * m.n.len()).view_of())
+}
+
+/// The coordinates of a point in bytes; it fails for the point at infinity.
+priv fn Curve.flat(c: Curve, p: Point) -> (Vec<u8>, Vec<u8>) fails { SshError } {
+    let zero: u64 = 0
+    for w in p.z { zero = zero | w }
+    if zero == 0 { fail broken("point at infinity") }
+    let inv = inverse(c.p, p.z.view_of())
+    let x = c.p.leave(c.p.mul(p.x.view_of(), inv.view_of()).view_of())
+    let y = c.p.leave(c.p.mul(p.y.view_of(), inv.view_of()).view_of())
+    (bytes_of(x.view_of(), c.size), bytes_of(y.view_of(), c.size))
+}
+
+/// Reads `04 || x || y` and checks that it is on the curve (SEC 1, 3.2.2; the cofactor is 1).
+fn Curve.point(c: Curve, data: [u8]) -> Point fails { SshError } {
+    if data.len() != 1 + 2 * c.size || data[0] != 4 { fail broken("bad point") }
+    let k: u64 = c.p.n.len()
+    let x = words_of(data[1..1 + c.size], k)
+    let y = words_of(data[1 + c.size..data.len()], k)
+    if below(x.view_of(), c.p.n.view_of()) == 0 || below(y.view_of(), c.p.n.view_of()) == 0 { fail broken("bad point") }
+    let m: Mod = c.p
+    let xi = m.enter(x.view_of())
+    let yi = m.enter(y.view_of())
+    // y^2 = x^3 - 3x + b
+    let cube = m.mul(m.mul(xi.view_of(), xi.view_of()).view_of(), xi.view_of())
+    let less = m.sub(m.sub(m.sub(cube.view_of(), xi.view_of()).view_of(), xi.view_of()).view_of(), xi.view_of())
+    if m.add(less.view_of(), c.b.view_of()) != m.mul(yi.view_of(), yi.view_of()) { fail broken("the point isn't on the curve") }
+    Point { x: xi, y: yi, z: c.g.z.clone() }
+}
+
+/// Whether `d` is from 1 to the order minus 1.
+priv fn Curve.scalar_ok(c: Curve, d: [u8]) -> bool {
+    let words = words_of(d, c.n.n.len())
+    let any: u64 = 0
+    for w in words { any = any | w }
+    d.len() == c.size && below(words.view_of(), c.n.n.view_of()) == 1 && any != 0
+}
+
+/// A new private number.
+fn Curve.secret(c: Curve) -> Vec<u8> needs { std.sys.Random } fails { SshError } {
+    for _ in 0..100u64 {
+        let d = random(c.size)?
+        if c.size == 66 { d[0] = d[0] & 1 }
+        if c.scalar_ok(d.view_of()) { return d }
+    }
+    fail SshError.Transport { message: "the random numbers aren't random" }
+}
+
+/// The public point of a private number, as `04 || x || y`.
+fn Curve.public(c: Curve, d: [u8]) -> Vec<u8> fails { SshError } {
+    if !c.scalar_ok(d) { fail broken("bad private number") }
+    let (x, y) = c.flat(c.times(d, c.g))?
+    let out = std.bytes.Bytes.with_capacity(1 + 2 * c.size)
+    out.push_byte(4)
+    out.push_bytes(x.view_of())
+    out.push_bytes(y.view_of())
+    out.into_vec()
+}
+
+/// The shared number of ECDH: the x coordinate.
+fn Curve.shared(c: Curve, d: [u8], peer: [u8]) -> Vec<u8> fails { SshError } {
+    if !c.scalar_ok(d) { fail broken("bad private number") }
+    let p = c.point(peer)?
+    let (x, _) = c.flat(c.times(d, p))?
+    x
+}
+
+/// `data` as a number modulo the order, in Montgomery form. It is below twice the order.
+priv fn Curve.scalar(c: Curve, data: [u8]) -> Vec<u64> {
+    let k: u64 = c.n.n.len()
+    let words = words_of(data, k)
+    let less = zeros(k)
+    let under: u64 = sub_words(mut less, words.view_of(), c.n.n.view_of())
+    c.n.enter(choose(under, words.view_of(), less.view_of()).view_of())
+}
+
+priv fn Curve.padded(c: Curve, v: [u8]) -> Vec<u8> { bytes_of(words_of(v, c.n.n.len()).view_of(), c.size) }
+
+/// The update of the generator of RFC 6979, 3.2.
+priv fn Curve.mix(c: Curve, key: [u8], v: [u8], mark: u8, d: [u8], digest: [u8]) -> Vec<u8> {
+    let text = std.bytes.Bytes.new()
+    text.push_bytes(v)
+    text.push_byte(mark)
+    text.push_bytes(d)
+    text.push_bytes(digest)
+    c.hash.hmac(key, text.view_of())
+}
+
+/// ECDSA (FIPS 186-5) over the curve's own hash, `r` and `s` as big-endian numbers.
+fn Curve.verify(c: Curve, public: [u8], message: [u8], r: [u8], s: [u8]) -> bool {
+    if r.len() > c.size || s.len() > c.size { return false }
+    let r_full = c.padded(r)
+    if !c.scalar_ok(r_full.view_of()) || !c.scalar_ok(c.padded(s).view_of()) { return false }
+    try {
+        let q = c.point(public)?
+        let inv = inverse(c.n, c.scalar(s).view_of())
+        let z = c.scalar(c.hash.of(message).view_of())
+        let u1 = c.n.leave(c.n.mul(z.view_of(), inv.view_of()).view_of())
+        let u2 = c.n.leave(c.n.mul(c.scalar(r).view_of(), inv.view_of()).view_of())
+        let sum = c.add(c.times(bytes_of(u1.view_of(), c.size).view_of(), c.g), c.times(bytes_of(u2.view_of(), c.size).view_of(), q))
+        let (x, _) = c.flat(sum)?
+        bytes_of(c.n.leave(c.scalar(x.view_of()).view_of()).view_of(), c.size) == r_full
+    } catch { _ => false }
+}
+
+/// ECDSA with the nonce of RFC 6979, which needs no random numbers: `(r, s)`.
+fn Curve.sign(c: Curve, d: [u8], message: [u8]) -> (Vec<u8>, Vec<u8>) fails { SshError } {
+    if !c.scalar_ok(d) { fail broken("bad private number") }
+    let digest = c.hash.of(message)
+    let z = c.scalar(digest.view_of())
+    let reduced = bytes_of(c.n.leave(z.view_of()).view_of(), c.size)
+    let size: u64 = digest.len()
+    let key = Vec.new<u8>()
+    let v = Vec.new<u8>()
+    for _ in 0..size {
+        key.push(0)
+        v.push(1)
+    }
+    for mark in [0u8, 1u8] {
+        key = c.mix(key.view_of(), v.view_of(), mark, d, reduced.view_of())
+        v = c.hash.hmac(key.view_of(), v.view_of())
+    }
+    for _ in 0..100u64 {
+        let t = std.bytes.Bytes.new()
+        while t.len() < c.size {
+            v = c.hash.hmac(key.view_of(), v.view_of())
+            t.push_bytes(v.view_of())
+        }
+        let k = t.view_range(0, c.size).to_vec()
+        if c.size == 66 {
+            // 521 bits: the seven lowest of the 528 are dropped.
+            for n in 0..66u64 {
+                let i: u64 = 65 - n
+                k[i] = (k[i] >> 7) | (if i > 0 { (k[i - 1] & 0x7F) << 1 } else { 0u8 })
+            }
+        }
+        if c.scalar_ok(k.view_of()) {
+            let (x, _) = c.flat(c.times(k.view_of(), c.g))?
+            let r = c.scalar(x.view_of())
+            let r_out = bytes_of(c.n.leave(r.view_of()).view_of(), c.size)
+            let sum = c.n.add(z.view_of(), c.n.mul(r.view_of(), c.scalar(d).view_of()).view_of())
+            let s = c.n.mul(inverse(c.n, c.scalar(k.view_of()).view_of()).view_of(), sum.view_of())
+            let s_out = bytes_of(c.n.leave(s.view_of()).view_of(), c.size)
+            if c.scalar_ok(r_out.view_of()) && c.scalar_ok(s_out.view_of()) { return (r_out, s_out) }
+        }
+        key = c.mix(key.view_of(), v.view_of(), 0, "", "")
+        v = c.hash.hmac(key.view_of(), v.view_of())
+    }
+    fail broken("no signature")
+}
+
+const P256_P: str = "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff"
+const P256_N: str = "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"
+const P256_B: str = "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b"
+const P256_X: str = "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
+const P256_Y: str = "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"
+const P384_P: str = "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff"
+const P384_N: str = "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973"
+const P384_B: str = "b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef"
+const P384_X: str = "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7"
+const P384_Y: str = "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f"
+const P521_P: str = "01ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+const P521_N: str = "01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386409"
+const P521_B: str = "0051953eb9618e1c9a1f929a21a0b68540eea2da725b99b315f3b8b489918ef109e156193951ec7e937b1652c0bd3bb1bf073573df883d2c34f1ef451fd46b503f00"
+const P521_X: str = "00c6858e06b70404e9cd9e3ecb662395b4429c648139053fb521f828af606b4d3dbaa14b5e77efe75928fe1dc127a2ffa8de3348b3c1856a429bf97e7e31c2e5bd66"
+const P521_Y: str = "011839296a789a3bc0045c8a5fb42c7d1bd998f54449579b446817afbd17273e662c97ee72995ef42640c550b9013fad0761353c7086a272c24088be94769fd16650"

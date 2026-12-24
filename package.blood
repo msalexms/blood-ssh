@@ -4,5 +4,4 @@ Package {
     name: "ssh"
     version: "0.1.0"
     src: "."
-    deps: [Dep { name: "tls", source: .Blood, caps: [.Fs] }]
 }

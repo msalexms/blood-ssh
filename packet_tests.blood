@@ -1,0 +1,71 @@
+namespace ssh
+
+priv fn pattern(n: u64, seed: u64) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for i in 0..n { out.push(((i * 7 + seed) % 256).to_u8()) }
+    out
+}
+
+priv fn link_with(cipher: str, mac: str) -> Link fails { SshError } {
+    let .Some(s) = suite(cipher, mac) else { fail broken("no such suite") }
+    let l = Link.new()
+    l.change(s, pattern(s.key, 1).view_of(), pattern(s.iv, 2).view_of(), pattern(s.mac_key, 3).view_of())?
+    l
+}
+
+test "every cipher and MAC opens what it seals, in pieces, and refuses a change" { provide { std.sys.Random.Fixed } { packets_round_trip()? } }
+
+priv fn packets_round_trip() needs { std.sys.Random } fails { SshError, std.Malformed } {
+    for (cipher, mac) in [
+        ("chacha20-poly1305@openssh.com", ""),
+        ("aes256-gcm@openssh.com", ""),
+        ("aes128-gcm@openssh.com", ""),
+        ("aes256-ctr", "hmac-sha2-256-etm@openssh.com"),
+        ("aes192-ctr", "hmac-sha2-512-etm@openssh.com"),
+        ("aes128-ctr", "hmac-sha1-etm@openssh.com"),
+        ("aes256-ctr", "hmac-sha2-512"),
+        ("aes128-ctr", "hmac-sha2-256"),
+        ("aes128-ctr", "hmac-sha1"),
+    ] {
+        let from = link_with(cipher, mac)?
+        let to = link_with(cipher, mac)?
+        let wire = std.bytes.Bytes.new()
+        for size in [1u64, 11u64, 12u64, 255u64, 1000u64] { from.seal(pattern(size, size).view_of(), mut wire)? }
+        let input = std.bytes.Bytes.new()
+        let got: u64 = 0
+        for b in wire.view_of() {
+            input.push_byte(b)
+            if to.open(mut input)? is .Some(payload) {
+                assert payload == pattern(payload.len(), payload.len())
+                got += 1
+            }
+        }
+        assert got == 5 && input.is_empty() && to.seq == 5
+        // One bit changed anywhere after the length is noticed.
+        for at in [4u64, 9u64, 30u64] {
+            let l = link_with(cipher, mac)?
+            let reader = link_with(cipher, mac)?
+            let sealed = std.bytes.Bytes.new()
+            l.seal(pattern(40, 9).view_of(), mut sealed)?
+            sealed.set(at, sealed.byte(at) ^ 1)
+            assert try { let _ = reader.open(mut sealed)?; false } catch { _ => true }
+        }
+    }
+    assert suite("aes256-ctr", "none") is .None && suite("none", "none") is .None
+}
+
+test "packets without a cipher have the shape of RFC 4253" { provide { std.sys.Random.Fixed } { plain_packets()? } }
+
+priv fn plain_packets() needs { std.sys.Random } fails { SshError, std.Malformed } {
+    let l = Link.new()
+    let wire = std.bytes.Bytes.new()
+    l.seal(pattern(3, 0).view_of(), mut wire)?
+    // 4 of length, 1 of padding length, 3 of payload, and padding up to a multiple of 8.
+    assert wire.len() == 16 && hex(wire.view_range(0, 8)) == "0000000c0800070e"
+    for bad in ["0000000004000000", "00000003040000000000", "0000000cff0000000000000000000000", "0000000c020000000000000000000000", "7fffffff0400000000"] {
+        let reader = Link.new()
+        let input = std.bytes.Bytes.new()
+        let _ = input.push_hex_decoded(bad)?
+        assert try { let _ = reader.open(mut input)?; false } catch { _ => true }
+    }
+}

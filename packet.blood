@@ -1,0 +1,275 @@
+/// The binary packet protocol: RFC 4253, section 6, with the ciphers of RFC 4344 (AES-CTR), RFC
+/// 5647 as `aes*-gcm@openssh.com` reads it, `chacha20-poly1305@openssh.com`, and the MACs of RFC
+/// 4253 and RFC 6668, also as encrypt-then-MAC (`-etm@openssh.com`).
+namespace ssh
+
+/// The largest packet taken from the other side; RFC 4253 asks for at least 35000.
+const MAX_PACKET: u64 = 262144
+
+@derive(std.Eq, std.Copy)
+enum CipherKind { Plain, ChaCha, Gcm, Ctr }
+
+@derive(std.Eq, std.Copy)
+enum MacKind { None, Sha1, Sha256, Sha512 }
+
+/// How much key material a cipher and a MAC take.
+@derive(std.Copy)
+struct Suite {
+    cipher: CipherKind
+    key: u64
+    iv: u64
+    mac: MacKind
+    mac_key: u64
+    /// The MAC covers the encrypted packet, whose length goes in the clear.
+    etm: bool
+}
+
+fn suite(cipher: str, mac: str) -> Option<Suite> {
+    let (kind, key, iv) = match cipher {
+        "chacha20-poly1305@openssh.com" => (CipherKind.ChaCha, 64u64, 0u64),
+        "aes256-gcm@openssh.com" => (CipherKind.Gcm, 32u64, 12u64),
+        "aes128-gcm@openssh.com" => (CipherKind.Gcm, 16u64, 12u64),
+        "aes256-ctr" => (CipherKind.Ctr, 32u64, 16u64),
+        "aes192-ctr" => (CipherKind.Ctr, 24u64, 16u64),
+        "aes128-ctr" => (CipherKind.Ctr, 16u64, 16u64),
+        _ => return .None,
+    }
+    if kind != .Ctr { return .Some(Suite { cipher: kind, key, iv, mac: .None, mac_key: 0, etm: false }) }
+    let (hash, size) = match mac {
+        "hmac-sha2-256" | "hmac-sha2-256-etm@openssh.com" => (MacKind.Sha256, 32u64),
+        "hmac-sha2-512" | "hmac-sha2-512-etm@openssh.com" => (MacKind.Sha512, 64u64),
+        "hmac-sha1" | "hmac-sha1-etm@openssh.com" => (MacKind.Sha1, 20u64),
+        _ => return .None,
+    }
+    .Some(Suite { cipher: kind, key, iv, mac: hash, mac_key: size, etm: mac.ends_with("-etm@openssh.com") })
+}
+
+fn MacKind.size(m: MacKind) -> u64 {
+    match m {
+        .None => 0,
+        .Sha1 => 20,
+        .Sha256 => 32,
+        .Sha512 => 64,
+    }
+}
+
+/// One direction of a connection: its keys, and how much has gone through them.
+struct Link {
+    suite: Suite
+    key: Vec<u8>
+    gcm: Vec<std.crypto.AesGcmKey>
+    ctr: Vec<AesCtr>
+    iv: Vec<u8>
+    mac_key: Vec<u8>
+    /// Packets since the connection began, modulo 2^32, whatever the keys.
+    seq: u32
+    /// Since the last change of keys.
+    bytes: u64
+    packets: u64
+    /// While receiving, the size of the packet whose length is already known.
+    expected: Option<u64>
+}
+
+fn Link.new() -> Link {
+    Link {
+        suite: Suite { cipher: .Plain, key: 0, iv: 0, mac: .None, mac_key: 0, etm: false }
+        key: Vec.new<u8>()
+        gcm: Vec.new<std.crypto.AesGcmKey>()
+        ctr: Vec.new<AesCtr>()
+        iv: Vec.new<u8>()
+        mac_key: Vec.new<u8>()
+        seq: 0
+        bytes: 0
+        packets: 0
+        expected: .None
+    }
+}
+
+/// New keys from the next packet on.
+fn Link.change(mut l: Link, suite: Suite, key: [u8], iv: [u8], mac_key: [u8]) fails { SshError } {
+    for i in 0..l.key.len() { l.key[i] = 0 }
+    for i in 0..l.mac_key.len() { l.mac_key[i] = 0 }
+    l.suite = suite
+    l.key = key.to_vec()
+    l.iv = iv.to_vec()
+    l.mac_key = mac_key.to_vec()
+    l.gcm = Vec.new<std.crypto.AesGcmKey>()
+    l.ctr = Vec.new<AesCtr>()
+    match suite.cipher {
+        .Gcm => l.gcm.push(try { std.crypto.AesGcmKey.new(key)? } catch { _ => fail broken("bad key") }),
+        .Ctr => l.ctr.push(AesCtr.new(key, iv)),
+        .ChaCha | .Plain => {},
+    }
+    l.bytes = 0
+    l.packets = 0
+}
+
+/// Whether the length goes apart from what the cipher's blocks count.
+fn Link.apart(l: Link) -> bool { l.suite.cipher == .ChaCha || l.suite.cipher == .Gcm || l.suite.etm }
+
+fn Link.block(l: Link) -> u64 { if l.suite.cipher == .Gcm || l.suite.cipher == .Ctr { 16 } else { 8 } }
+
+fn Link.tag(l: Link) -> u64 {
+    if l.suite.cipher == .ChaCha || l.suite.cipher == .Gcm { 16 } else { l.suite.mac.size() }
+}
+
+fn Link.count(mut l: Link, bytes: u64) {
+    l.seq = l.seq.wrapping_add(1)
+    l.packets += 1
+    l.bytes += bytes
+    if l.suite.cipher == .Gcm {
+        // The last eight bytes of the nonce count the packets.
+        let carry: u32 = 1
+        for n in 0..8u64 {
+            let sum: u32 = l.iv[11 - n].to_u32() + carry
+            l.iv[11 - n] = (sum & 0xFF).to_u8()
+            carry = sum >> 8
+        }
+    }
+}
+
+/// Four zeros and the sequence number as `uint64`: the 64-bit nonce of the original ChaCha20.
+fn Link.nonce(l: Link) -> [u8; 12] {
+    let out: [u8; 12] = [0u8; 12]
+    for i in 0..4u64 { out[8 + i] = ((l.seq >> (24 - 8 * i).to_u32()) & 0xFF).to_u8() }
+    out
+}
+
+fn Link.half(l: Link, from: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = l.key[from + i] }
+    out
+}
+
+/// The Poly1305 tag of what is on the wire of a ChaCha20 packet.
+fn Link.poly(l: Link, wire: [u8]) -> Vec<u8> {
+    let first: [u8; 64] = [0u8; 64]
+    std.crypto.chacha20_block(l.half(0), 0, l.nonce(), mut first)
+    let one_time: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { one_time[i] = first[i] }
+    let tag: [u8; 16] = [0u8; 16]
+    std.crypto.poly1305_mac(one_time, wire, mut tag)
+    tag[0..16].to_vec()
+}
+
+/// `data` with ChaCha20 under one of the two keys.
+fn Link.chacha(l: Link, from: u64, counter: u32, mut data: [u8]) fails { SshError } {
+    let copy = data.to_vec()
+    let _ = try { std.crypto.chacha20_xor_into(l.half(from), counter, l.nonce(), copy.view_of(), mut data)? } catch { _ => fail broken("packet too long") }
+}
+
+/// The HMAC of the sequence number and the packet.
+fn Link.hmac(l: Link, packet: [u8]) -> Vec<u8> {
+    let text = std.bytes.Bytes.with_capacity(packet.len() + 4)
+    text.push_u32_be(l.seq)
+    text.push_bytes(packet)
+    match l.suite.mac {
+        .None => Vec.new<u8>(),
+        .Sha1 => std.crypto.hmac_sha1(l.mac_key.view_of(), text.view_of())[0..20].to_vec(),
+        .Sha256 => std.crypto.hmac_sha256(l.mac_key.view_of(), text.view_of())[0..32].to_vec(),
+        .Sha512 => std.crypto.hmac_sha512(l.mac_key.view_of(), text.view_of())[0..64].to_vec(),
+    }
+}
+
+fn random(n: u64) -> Vec<u8> needs { std.sys.Random } fails { SshError } {
+    try { std.sys.Random.bytes(n)? } catch { std.os.Errno { code } => fail SshError.Transport { message: "no random numbers (error $code)" } }
+}
+
+/// Adds `payload` to `out` as an encrypted packet.
+fn Link.seal(mut l: Link, payload: [u8], mut out: std.bytes.Bytes) needs { std.sys.Random } fails { SshError } {
+    let block: u64 = l.block()
+    let counted: u64 = payload.len() + (if l.apart() { 1 } else { 5 })
+    let pad: u64 = block - counted % block
+    if pad < 4 { pad += block }
+    let size: u64 = 1 + payload.len() + pad
+    let start: u64 = out.len()
+    out.push_u32_be(size.to_u32())
+    let filler = random(pad)?
+    if l.suite.cipher == .Gcm {
+        let plain = std.bytes.Bytes.with_capacity(size)
+        plain.push_byte(pad.to_u8())
+        plain.push_bytes(payload)
+        plain.push_bytes(filler.view_of())
+        let aad = out.view_of()[start..start + 4].to_vec()
+        try { l.gcm[0].seal(l.iv.view_of(), aad.view_of(), plain.view_of(), mut out)? } catch { _ => fail broken("packet too long") }
+        l.count(size)
+        return
+    }
+    out.push_byte(pad.to_u8())
+    out.push_bytes(payload)
+    out.push_bytes(filler.view_of())
+    let end: u64 = out.len()
+    let tag: Vec<u8> = Vec.new<u8>()
+    match l.suite.cipher {
+        .ChaCha => {
+            l.chacha(32, 0, mut out.slice_mut(start, start + 4))?
+            l.chacha(0, 1, mut out.slice_mut(start + 4, end))?
+            tag = l.poly(out.view_range(start, end))
+        },
+        .Ctr => {
+            if l.suite.etm {
+                l.ctr[0].apply(mut out.slice_mut(start + 4, end))
+                tag = l.hmac(out.view_range(start, end))
+            } else {
+                tag = l.hmac(out.view_range(start, end))
+                l.ctr[0].apply(mut out.slice_mut(start, end))
+            }
+        },
+        .Plain | .Gcm => {},
+    }
+    out.push_bytes(tag.view_of())
+    l.count(size)
+}
+
+/// Takes the next packet's payload from the front of `input`, or nothing while it isn't whole.
+fn Link.open(mut l: Link, mut input: std.bytes.Bytes) -> Option<Vec<u8>> fails { SshError } {
+    let ahead: u64 = if l.suite.cipher == .Ctr && !l.suite.etm { 16 } else { 4 }
+    let size: u64 = match l.expected {
+        .Some(known) => known,
+        .None => {
+            if input.len() < ahead { return .None }
+            // The first block is decrypted in place, to know the length.
+            if ahead == 16 { l.ctr[0].apply(mut input.slice_mut(0, 16)) }
+            let head = input.view_range(0, 4).to_vec()
+            if l.suite.cipher == .ChaCha { l.chacha(32, 0, mut head)? }
+            let read: u64 = be32(head.view_of(), 0).to_u64()
+            let counted: u64 = read + (if l.apart() { 0 } else { 4 })
+            if read < 5 || read > MAX_PACKET || counted % l.block() != 0 || counted < l.block() { fail broken("bad packet length") }
+            l.expected = .Some(read)
+            read
+        },
+    }
+    let end: u64 = 4 + size
+    let whole: u64 = end + l.tag()
+    if input.len() < whole { return .None }
+    let wrong = broken("a packet was altered on the way")
+    let sent = input.view_range(end, whole).to_vec()
+    match l.suite.cipher {
+        .Plain => {},
+        .Gcm => {
+            let plain = std.bytes.Bytes.with_capacity(size)
+            try { l.gcm[0].open(l.iv.view_of(), input.view_range(0, 4), input.view_range(4, whole), mut plain)? } catch { _ => fail wrong }
+            input.copy_from_slice(4, plain.view_of(), 0, size)
+        },
+        .ChaCha => {
+            if !std.crypto.ct_eq(l.poly(input.view_range(0, end)).view_of(), sent.view_of()) { fail wrong }
+            l.chacha(0, 1, mut input.slice_mut(4, end))?
+        },
+        .Ctr => {
+            if l.suite.etm {
+                if !std.crypto.ct_eq(l.hmac(input.view_range(0, end)).view_of(), sent.view_of()) { fail wrong }
+                l.ctr[0].apply(mut input.slice_mut(4, end))
+            } else {
+                l.ctr[0].apply(mut input.slice_mut(16, end))
+                if !std.crypto.ct_eq(l.hmac(input.view_range(0, end)).view_of(), sent.view_of()) { fail wrong }
+            }
+        },
+    }
+    let pad: u64 = input.byte(4).to_u64()
+    if pad < 4 || pad + 1 > size { fail broken("bad padding") }
+    let payload = input.view_range(5, end - pad).to_vec()
+    input.consume(whole)
+    l.expected = .None
+    l.count(size)
+    .Some(payload)
+}

@@ -1,0 +1,203 @@
+/// Arithmetic modulo a large odd number, for finite-field Diffie-Hellman, RSA signatures and the
+/// curve P-521. Montgomery form; neither the branches nor the memory accesses depend on the values,
+/// only on their sizes.
+namespace ssh
+
+/// An odd modulus with what Montgomery multiplication needs.
+struct Mod {
+    n: Vec<u64>
+    /// -1/n modulo 2^64.
+    inv: u64
+    /// 2^(128 k) modulo n, that takes a number into Montgomery form.
+    square: Vec<u64>
+}
+
+/// Big-endian bytes to `k` words, the lowest one first. What doesn't fit is dropped.
+fn words_of(data: [u8], k: u64) -> Vec<u64> {
+    let out = zeros(k)
+    for i in 0..data.len() {
+        let word: u64 = i / 8
+        if word < k { out[word] = out[word] | (data[data.len() - 1 - i].to_u64() << (8 * (i % 8))) }
+    }
+    out
+}
+
+/// The `size` lowest bytes of a number, big-endian.
+fn bytes_of(x: [u64], size: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(size)
+    for n in 0..size {
+        let i: u64 = size - 1 - n
+        out.push(if i / 8 < x.len() { ((x[i / 8] >> (8 * (i % 8))) & 0xFF).to_u8() } else { 0u8 })
+    }
+    out
+}
+
+fn zeros(k: u64) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(k)
+    for _ in 0..k { out.push(0) }
+    out
+}
+
+/// `a - b` in `out`, and 1 when `a < b`.
+@overflow(wrap)
+fn sub_words(mut out: [u64], a: [u64], b: [u64]) -> u64 {
+    let borrow: u64 = 0
+    for i in 0..out.len() {
+        let d: u64 = a[i] - b[i]
+        let r: u64 = d - borrow
+        borrow = std.crypto.ct_borrow_u64(a[i], b[i], d) | std.crypto.ct_borrow_u64(d, borrow, r)
+        out[i] = r
+    }
+    borrow
+}
+
+/// `a + b` in `out`, and the carry.
+@overflow(wrap)
+fn add_words(mut out: [u64], a: [u64], b: [u64]) -> u64 {
+    let carry: u64 = 0
+    for i in 0..out.len() {
+        let (sum, over) = std.crypto.ct_add_carry_u64(a[i], b[i], carry)
+        out[i] = sum
+        carry = over
+    }
+    carry
+}
+
+/// `a` where `bit` is 1 and `b` where it is 0.
+fn choose(bit: u64, a: [u64], b: [u64]) -> Vec<u64> {
+    let mask: u64 = std.crypto.ct_mask_u64(bit)
+    let out = Vec.with_capacity<u64>(a.len())
+    for i in 0..a.len() { out.push((a[i] & mask) | (b[i] & ~mask)) }
+    out
+}
+
+/// 1 when `a < b`, both of the same size.
+fn below(a: [u64], b: [u64]) -> u64 {
+    let scratch = zeros(a.len())
+    sub_words(mut scratch, a, b)
+}
+
+/// `n` in big-endian bytes. It must be odd and more than 1.
+@overflow(wrap)
+fn Mod.new(n: [u8]) -> Mod fails { SshError } {
+    let from: u64 = 0
+    while from < n.len() && n[from] == 0 { from += 1 }
+    let size: u64 = n.len() - from
+    if size == 0 || n[n.len() - 1] & 1 == 0 || (size == 1 && n[from] == 1) { fail broken("bad modulus") }
+    let k: u64 = (size + 7) / 8
+    let words = words_of(n, k)
+    // Newton's iteration doubles the right bits each time: 3, 6, 12, 24, 48, 96.
+    let x: u64 = words[0]
+    for _ in 0..5u64 { x = x * (2 - words[0] * x) }
+    let m = Mod { n: words, inv: 0 - x, square: Vec.new<u64>() }
+    let r = zeros(k)
+    r[0] = 1
+    for _ in 0..128 * k { r = m.add(r.view_of(), r.view_of()) }
+    m.square = r
+    m
+}
+
+/// `a + b`, both below the modulus.
+fn Mod.add(m: Mod, a: [u64], b: [u64]) -> Vec<u64> {
+    let sum = zeros(m.n.len())
+    let over: u64 = add_words(mut sum, a, b)
+    let less = zeros(m.n.len())
+    let under: u64 = sub_words(mut less, sum.view_of(), m.n.view_of())
+    choose(over | (under ^ 1), less.view_of(), sum.view_of())
+}
+
+/// `a - b`, both below the modulus.
+fn Mod.sub(m: Mod, a: [u64], b: [u64]) -> Vec<u64> {
+    let less = zeros(m.n.len())
+    let under: u64 = sub_words(mut less, a, b)
+    let fixed = zeros(m.n.len())
+    let _ = add_words(mut fixed, less.view_of(), m.n.view_of())
+    choose(under, fixed.view_of(), less.view_of())
+}
+
+/// `a * b / 2^(64 k)`, both below the modulus.
+@overflow(wrap)
+fn Mod.mul(m: Mod, a: [u64], b: [u64]) -> Vec<u64> {
+    let k: u64 = m.n.len()
+    let t = zeros(k + 1)
+    let n: [u64] = m.n.view_of()
+    for i in 0..k {
+        let bi: u64 = b[i]
+        let carry: u64 = 0
+        for j in 0..k {
+            let p = a[j].mul_wide(bi)
+            let (s, c1) = std.crypto.ct_add_carry_u64(p.lo, t[j], 0)
+            let (s2, c2) = std.crypto.ct_add_carry_u64(s, carry, 0)
+            t[j] = s2
+            carry = p.hi + c1 + c2
+        }
+        let (top, over) = std.crypto.ct_add_carry_u64(t[k], carry, 0)
+        let q: u64 = t[0] * m.inv
+        let first = q.mul_wide(n[0])
+        let (_, c0) = std.crypto.ct_add_carry_u64(first.lo, t[0], 0)
+        carry = first.hi + c0
+        for j in 1..k {
+            let p = q.mul_wide(n[j])
+            let (s, c1) = std.crypto.ct_add_carry_u64(p.lo, t[j], 0)
+            let (s2, c2) = std.crypto.ct_add_carry_u64(s, carry, 0)
+            t[j - 1] = s2
+            carry = p.hi + c1 + c2
+        }
+        let (end, more) = std.crypto.ct_add_carry_u64(top, carry, 0)
+        t[k - 1] = end
+        t[k] = over + more
+    }
+    let less = zeros(k)
+    let under: u64 = sub_words(mut less, t.view_of()[0..k], n)
+    choose(t[k] | (under ^ 1), less.view_of(), t.view_of()[0..k])
+}
+
+/// Into Montgomery form, from a number below the modulus.
+fn Mod.enter(m: Mod, a: [u64]) -> Vec<u64> { m.mul(a, m.square.view_of()) }
+
+/// Out of Montgomery form.
+fn Mod.leave(m: Mod, a: [u64]) -> Vec<u64> {
+    let one = zeros(m.n.len())
+    one[0] = 1
+    m.mul(a, one.view_of())
+}
+
+/// `base` (in Montgomery form, as the result) to the power of a big-endian number. The time
+/// depends on the size of the exponent, not on its value.
+fn Mod.pow(m: Mod, base: [u64], exponent: [u8]) -> Vec<u64> {
+    let k: u64 = m.n.len()
+    let one = zeros(k)
+    one[0] = 1
+    let table = Vec.new<Vec<u64>>()
+    table.push(m.enter(one.view_of()))
+    for i in 1..16u64 {
+        let next = m.mul(table[i - 1].view_of(), base)
+        table.push(next)
+    }
+    let out = table[0].clone()
+    for byte in exponent {
+        for digit in [byte >> 4, byte & 15] {
+            for _ in 0..4u64 { out = m.mul(out.view_of(), out.view_of()) }
+            // Every entry is read, whichever is wanted.
+            let entry = zeros(k)
+            for i in 0..16u64 {
+                let mask: u64 = std.crypto.ct_mask_u64(std.crypto.ct_is_zero_u64(i ^ digit.to_u64()))
+                for j in 0..k { entry[j] = entry[j] | (table[i][j] & mask) }
+            }
+            out = m.mul(out.view_of(), entry.view_of())
+        }
+    }
+    out
+}
+
+/// `base^exponent mod n`, all in big-endian bytes, as long as `n` without its zeros in front.
+fn mod_pow(base: [u8], exponent: [u8], n: [u8]) -> Vec<u8> fails { SshError } {
+    let m = Mod.new(n)?
+    let b = words_of(base, m.n.len())
+    if base.len() > n.len() || below(b.view_of(), m.n.view_of()) == 0 { fail broken("number out of range") }
+    let inside = m.enter(b.view_of())
+    let power = m.pow(inside.view_of(), exponent)
+    let from: u64 = 0
+    while n[from] == 0 { from += 1 }
+    bytes_of(m.leave(power.view_of()).view_of(), n.len() - from)
+}
