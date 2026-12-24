@@ -15,9 +15,13 @@ pub struct Login {
     at: u64
     by_questions: bool
     rounds: u64
+    /// Whether the way at `at` has been sent.
+    sent: bool
+    /// What the server said it takes, the last time.
+    methods: Vec<str>
 }
 
-pub fn Login.new(user: str, move ways: Vec<Way>) -> Login { Login { user: user.clone(), ways, at: 0, by_questions: false, rounds: 0 } }
+pub fn Login.new(user: str, move ways: Vec<Way>) -> Login { Login { user: user.clone(), ways, at: 0, by_questions: false, rounds: 0, sent: false, methods: Vec.new<str>() } }
 
 /// The first attempt. With no ways it asks the server which methods it takes.
 pub fn Login.start(mut l: Login, mut c: Client) needs { std.sys.Random } fails { SshError } {
@@ -25,6 +29,7 @@ pub fn Login.start(mut l: Login, mut c: Client) needs { std.sys.Random } fails {
 }
 
 priv fn Login.go(mut l: Login, mut c: Client) needs { std.sys.Random } fails { SshError } {
+    l.sent = true
     match l.ways[l.at] {
         .Key { key } => c.login_key(l.user, key)?,
         .Password { password } => {
@@ -34,23 +39,31 @@ priv fn Login.go(mut l: Login, mut c: Client) needs { std.sys.Random } fails { S
 }
 
 /// Tries the next way that the server takes. False when there is none left: ask the person, `add`
-/// what they say and call this again.
+/// what they say and call `go_on`.
 pub fn Login.refused(mut l: Login, mut c: Client, methods: [str]) -> bool needs { std.sys.Random } fails { SshError } {
+    l.methods.clear()
+    for m in methods { l.methods.push(m.clone()) }
     // A password is also given as an answer, for servers that only ask questions.
-    if l.at < l.ways.len() && !l.by_questions && l.ways[l.at] is .Password { .. } && has_name(methods, "keyboard-interactive") {
+    if l.sent && !l.by_questions && l.ways[l.at] is .Password { .. } && has_name(methods, "keyboard-interactive") {
         l.by_questions = true
         l.rounds = 0
         l.go(mut c)?
         return true
     }
-    if l.at < l.ways.len() { l.at += 1 }
+    if l.sent { l.at += 1 }
+    l.go_on(mut c)?
+}
+
+/// Goes on with what has been added since the server refused the rest. False when it takes none.
+pub fn Login.go_on(mut l: Login, mut c: Client) -> bool needs { std.sys.Random } fails { SshError } {
+    l.sent = false
     l.by_questions = false
     while l.at < l.ways.len() {
         let possible: bool = match l.ways[l.at] {
-            .Key { .. } => has_name(methods, "publickey"),
+            .Key { .. } => has_name(l.methods.view_of(), "publickey"),
             .Password { .. } => {
-                l.by_questions = !has_name(methods, "password")
-                !l.by_questions || has_name(methods, "keyboard-interactive")
+                l.by_questions = !has_name(l.methods.view_of(), "password")
+                !l.by_questions || has_name(l.methods.view_of(), "keyboard-interactive")
             },
         }
         if possible {
@@ -82,7 +95,7 @@ pub fn Login.asked(mut l: Login, mut c: Client, questions: [Question]) -> bool n
         c.answer([])?
         return true
     }
-    if !l.by_questions || l.at >= l.ways.len() || l.rounds > 0 || questions.len() != 1 || !asks_password(questions[0]) { return false }
+    if !l.sent || !l.by_questions || l.rounds > 0 || questions.len() != 1 || !asks_password(questions[0]) { return false }
     l.rounds += 1
     if l.ways[l.at] is .Password { password } { c.answer([password.clone()])? }
     true
