@@ -18,7 +18,7 @@ version=$(grep -oP 'version: "\K[^"]+' package.blood)
 git tag -f "v$version" > /dev/null
 cd "$work"
 {
-    echo 'Package { name: "app" src: "." entry: "app.main"'
+    echo 'Package { name: "app", src: ".", entry: "app.main",'
     awk '/^```blood/ {n++; on=1; next} /^```/ {on=0} on && n==1' "$repo/README.md" | sed "s|https://github.com/msalexms/blood-ssh|file://$repo|"
     echo '}'
 } > package.blood
