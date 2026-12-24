@@ -1,0 +1,149 @@
+/// AES in counter mode (RFC 4344, section 4; NIST SP 800-38A), which `std.crypto` keeps to itself.
+/// The S-box is computed, not looked up, so no memory access depends on the key or the data.
+namespace ssh
+
+/// A running AES-CTR stream: encrypting and decrypting are the same.
+pub struct AesCtr {
+    priv round_keys: [u8; 240]
+    priv rounds: u64
+    priv counter: [u8; 16]
+    /// Keystream ready to use, from `used` on.
+    priv stream: [u8; 128]
+    priv used: u64
+}
+
+/// Eight bits of 64 bytes at a time: bit `i` of every byte is in word `i`.
+priv struct Planes { b: [u64; 8] }
+
+/// The S-box over 64 bytes at once: the inverse in GF(2^8) as x^254, then the affine map.
+priv fn sub_planes(x: Planes) -> Planes {
+    let x2 = square(x)
+    let x3 = times(x2, x)
+    let x12 = square(square(x3))
+    let x15 = times(x12, x3)
+    let x240 = square(square(square(square(x15))))
+    let inv = times(times(x240, x12), x2)
+    let out = Planes { b: [0u64; 8] }
+    for i in 0..8u64 {
+        out.b[i] = inv.b[i] ^ inv.b[(i + 4) % 8] ^ inv.b[(i + 5) % 8] ^ inv.b[(i + 6) % 8] ^ inv.b[(i + 7) % 8]
+    }
+    for i in [0u64, 1u64, 5u64, 6u64] { out.b[i] = ~out.b[i] }
+    out
+}
+
+/// The product in GF(2^8) modulo x^8 + x^4 + x^3 + x + 1.
+priv fn times(p: Planes, q: Planes) -> Planes {
+    let w: [u64; 15] = [0u64; 15]
+    for i in 0..8u64 {
+        for j in 0..8u64 { w[i + j] = w[i + j] ^ (p.b[i] & q.b[j]) }
+    }
+    reduce(w)
+}
+
+priv fn square(p: Planes) -> Planes {
+    let w: [u64; 15] = [0u64; 15]
+    for i in 0..8u64 { w[2 * i] = p.b[i] }
+    reduce(w)
+}
+
+priv fn reduce(w: [u64; 15]) -> Planes {
+    let r: [u64; 15] = w
+    for n in 0..7u64 {
+        let i: u64 = 14 - n
+        for d in [8u64, 7u64, 5u64, 4u64] { r[i - d] = r[i - d] ^ r[i] }
+    }
+    let out = Planes { b: [0u64; 8] }
+    for i in 0..8u64 { out.b[i] = r[i] }
+    out
+}
+
+/// Replaces each of the first `n` (64 at most) bytes with its S-box value.
+priv fn sub_bytes(mut s: [u8], n: u64) {
+    let p = Planes { b: [0u64; 8] }
+    for at in 0..n {
+        for i in 0..8u64 { p.b[i] = p.b[i] | (((s[at] >> i.to_u8()) & 1).to_u64() << at) }
+    }
+    let q = sub_planes(p)
+    for at in 0..n {
+        let v: u8 = 0
+        for i in 0..8u64 { v = v | (((q.b[i] >> at) & 1).to_u8() << i.to_u8()) }
+        s[at] = v
+    }
+}
+
+priv fn double(b: u8) -> u8 {
+    let carry: u8 = 0u8.wrapping_sub(b >> 7) & 0x1B
+    ((b & 0x7F) << 1) ^ carry
+}
+
+/// `key` has 16, 24 or 32 bytes and `iv` 16.
+pub fn AesCtr.new(key: [u8], iv: [u8]) -> AesCtr requires (key.len() == 16 || key.len() == 24 || key.len() == 32) && iv.len() == 16 {
+    let words: u64 = key.len() / 4
+    let rounds: u64 = words + 6
+    let w: [u8; 240] = [0u8; 240]
+    for i in 0..key.len() { w[i] = key[i] }
+    let rcon: u8 = 1
+    for i in words..4 * (rounds + 1) {
+        let t: [u8; 4] = [w[4 * i - 4], w[4 * i - 3], w[4 * i - 2], w[4 * i - 1]]
+        if i % words == 0 {
+            t = [t[1], t[2], t[3], t[0]]
+            sub_bytes(mut t, 4)
+            t[0] = t[0] ^ rcon
+            rcon = double(rcon)
+        } else if words == 8 && i % words == 4 {
+            sub_bytes(mut t, 4)
+        }
+        for k in 0..4u64 { w[4 * i + k] = w[4 * (i - words) + k] ^ t[k] }
+    }
+    let counter: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { counter[i] = iv[i] }
+    AesCtr { round_keys: w, rounds, counter, stream: [0u8; 128], used: 128 }
+}
+
+/// Encrypts or decrypts `data` in place, going on where the last call ended.
+pub fn AesCtr.apply(mut c: AesCtr, mut data: [u8]) {
+    for i in 0..data.len() {
+        if c.used == 128 { c.refill() }
+        data[i] = data[i] ^ c.stream[c.used]
+        c.used += 1
+    }
+}
+
+/// Eight counter blocks, encrypted four at a time.
+priv fn AesCtr.refill(mut c: AesCtr) {
+    for half in 0..2u64 {
+        let s: [u8; 64] = [0u8; 64]
+        for block in 0..4u64 {
+            for i in 0..16u64 { s[16 * block + i] = c.counter[i] ^ c.round_keys[i] }
+            let carry: u32 = 1
+            for n in 0..16u64 {
+                let sum: u32 = c.counter[15 - n].to_u32() + carry
+                c.counter[15 - n] = (sum & 0xFF).to_u8()
+                carry = sum >> 8
+            }
+        }
+        for round in 1..c.rounds + 1 {
+            sub_bytes(mut s, 64)
+            let t: [u8; 64] = [0u8; 64]
+            for block in 0..4u64 {
+                for col in 0..4u64 {
+                    // ShiftRows takes row r from the column r to the right.
+                    let a: [u8; 4] = [0u8; 4]
+                    for r in 0..4u64 { a[r] = s[16 * block + 4 * ((col + r) % 4) + r] }
+                    let to: u64 = 16 * block + 4 * col
+                    for r in 0..4u64 {
+                        let mixed: u8 = if round == c.rounds {
+                            a[r]
+                        } else {
+                            double(a[r]) ^ double(a[(r + 1) % 4]) ^ a[(r + 1) % 4] ^ a[(r + 2) % 4] ^ a[(r + 3) % 4]
+                        }
+                        t[to + r] = mixed ^ c.round_keys[16 * round + 4 * col + r]
+                    }
+                }
+            }
+            s = t
+        }
+        for i in 0..64u64 { c.stream[64 * half + i] = s[i] }
+    }
+    c.used = 0
+}

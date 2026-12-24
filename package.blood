@@ -1,0 +1,8 @@
+/// SSH version 2 in Blood: transport, authentication and connection protocols, with no external
+/// program. The protocol does no I/O of its own.
+Package {
+    name: "ssh"
+    version: "0.1.0"
+    src: "."
+    deps: [Dep { name: "tls", source: .Blood, caps: [.Fs] }]
+}

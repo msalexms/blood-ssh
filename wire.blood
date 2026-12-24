@@ -1,0 +1,101 @@
+/// The data types of RFC 4251, section 5.
+namespace ssh
+
+/// Why a connection ended or a request was refused.
+@derive(std.Show)
+pub enum SshError {
+    /// The other side broke the protocol, or its message can't be trusted.
+    Protocol { message: str }
+    /// Both sides have no algorithm in common.
+    NoCommon { what: str }
+    /// The server's key isn't the expected one, or its signature is wrong.
+    HostKey { message: str }
+    /// A key file that can't be used.
+    Key { message: str }
+    /// The server ended the connection, with its reason.
+    Disconnected { code: u32, message: str }
+    /// The connection itself failed.
+    Transport { message: str }
+}
+
+fn broken(message: str) -> SshError { SshError.Protocol { message: message.clone() } }
+
+fn put_string(mut out: std.bytes.Bytes, data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    out.push_bytes(data)
+}
+
+fn put_text(mut out: std.bytes.Bytes, text: str) { put_string(mut out, std.bytes.of_str(text)) }
+
+fn put_bool(mut out: std.bytes.Bytes, on: bool) { out.push_byte(if on { 1u8 } else { 0u8 }) }
+
+/// A positive number given in big-endian bytes, as `mpint`: no needless zeros, and one in front
+/// when the first bit is set.
+fn put_mpint(mut out: std.bytes.Bytes, number: [u8]) {
+    let from: u64 = 0
+    while from < number.len() && number[from] == 0 { from += 1 }
+    let size: u64 = number.len() - from
+    if size == 0 {
+        out.push_u32_be(0)
+        return
+    }
+    let pad: bool = number[from] >= 128
+    out.push_u32_be((if pad { size + 1 } else { size }).to_u32())
+    if pad { out.push_byte(0) }
+    out.push_bytes(number[from..number.len()])
+}
+
+fn get_byte(data: [u8], mut at: u64) -> u8 fails { SshError } {
+    if at >= data.len() { fail broken("message cut short") }
+    at += 1
+    data[at - 1]
+}
+
+fn get_bool(data: [u8], mut at: u64) -> bool fails { SshError } { get_byte(data, mut at)? != 0 }
+
+fn get_u32(data: [u8], mut at: u64) -> u32 fails { SshError } {
+    if data.len() < 4 || at > data.len() - 4 { fail broken("message cut short") }
+    at += 4
+    be32(data, at - 4)
+}
+
+fn be32(d: [u8], at: u64) -> u32 {
+    (d[at].to_u32() << 24) | (d[at + 1].to_u32() << 16) | (d[at + 2].to_u32() << 8) | d[at + 3].to_u32()
+}
+
+fn get_string(data: [u8], mut at: u64) -> Vec<u8> fails { SshError } {
+    let size: u64 = get_u32(data, mut at)?.to_u64()
+    if size > data.len() - at { fail broken("message cut short") }
+    let out = Vec.with_capacity<u8>(size)
+    for b in data[at..at + size] { out.push(b) }
+    at += size
+    out
+}
+
+fn get_text(data: [u8], mut at: u64) -> str fails { SshError } {
+    std.text.from_utf8_lossy(get_string(data, mut at)?.view_of())
+}
+
+/// An `mpint` that must be positive, without zeros in front.
+fn get_mpint(data: [u8], mut at: u64) -> Vec<u8> fails { SshError } {
+    let raw = get_string(data, mut at)?
+    if raw.len() > 0 && raw[0] >= 128 { fail broken("negative number") }
+    let from: u64 = 0
+    while from < raw.len() && raw[from] == 0 { from += 1 }
+    let out = Vec.new<u8>()
+    for b in raw[from..raw.len()] { out.push(b) }
+    out
+}
+
+fn names(list: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for name in list.split(",") {
+        if !name.is_empty() { out.push(name.to_owned()) }
+    }
+    out
+}
+
+fn has_name(list: [str], name: str) -> bool {
+    for one in list { if one == name { return true } }
+    false
+}
