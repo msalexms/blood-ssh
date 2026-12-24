@@ -1,0 +1,40 @@
+namespace ssh
+
+priv fn answer(k: Known) -> str {
+    match k {
+        .Unknown => "unknown",
+        .Trusted => "trusted",
+        .Changed { line } => "changed $line",
+        .Revoked => "revoked",
+    }
+}
+
+test "known_hosts is read as OpenSSH does" {
+    // The last two were hidden with ssh-keygen -H.
+    let text: str = "# a comment\n\nweb.lan,10.0.0.5 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDbdBQ/Txzvq0nrcGefei7PqtCmeCQfZV+rJ/+SrQWZ7 someone\n[web.lan]:2222 ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBHNUddnO4Qp3h0XEcahX80ERKyzT5awMxKBNJHGjeFPsJHvqoTY0V0zSNbOEvUm3K3CVbk6QhZHpZotbwFVNdms=\n*.corp,!bad.corp ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDbdBQ/Txzvq0nrcGefei7PqtCmeCQfZV+rJ/+SrQWZ7\n@revoked * ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQDR8rBDgZpYp1xUGPCWQvgpi5/PVoAZEjnzWzj3vMBmAcpJ9M94d7KNg23JVuCoFDEmL+eMuMQHR9mV4mRqCN7kX+KcEk5FuWnHRInWWQcn+hR0HoxsZWQvXoOTJty5WzrPcicQLstUUQAF8CXx3jRnE7BxlOEDD9/7KZHBvgMclO4lrWIyUOG4Sq7pduOXAT+eDhy/vGdLTIlvOhqNv3nnPT43tUayT2BFH1vTnnFMb3EZDm9o445a0bu/r6FIAJ/Jya2ayWvhyJr1qIklGam6SUoB0EJWNo5QmqCxfZaG4S5YyTt5kVmOvAqY6aEWx9MJOMmRKnLbdsygX2k4Evaz\n@cert-authority *.lan ecdsa-sha2-nistp521 AAAAE2VjZHNhLXNoYTItbmlzdHA1MjEAAAAIbmlzdHA1MjEAAACFBAF9fgTwBRD9cmLE2FeyHjmaTl+79p+usRuQ7/vuU+CqLimuic1sdDOI094lDSgNUzh7NfI+fk9pNyZojWyQFov4PADdrZx3mskY+0lUWBuRew0NRvXAjGoOP06Vkh6V/wLA2bBDj6zwU52+x68y0VtFlyYaB9QdBK7ojQww9xBMzxTV7Q==\nweb.lan nonsense\nWEB?.lan	ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBHNUddnO4Qp3h0XEcahX80ERKyzT5awMxKBNJHGjeFPsJHvqoTY0V0zSNbOEvUm3K3CVbk6QhZHpZotbwFVNdms=\n|1|ikxGr9heCsOjhtXWs04RTfWHkjg=|ZaT/Z8hbiQLijKCTVG+cRCVJSQM= ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDbdBQ/Txzvq0nrcGefei7PqtCmeCQfZV+rJ/+SrQWZ7\n|1|fzHL3rodUQxjpKVmEHIgN1M+WXM=|AfaeNsJv8lAQAHgHFPcXhKE5OfM= ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBHNUddnO4Qp3h0XEcahX80ERKyzT5awMxKBNJHGjeFPsJHvqoTY0V0zSNbOEvUm3K3CVbk6QhZHpZotbwFVNdms="
+    let ed = PublicKey.parse_line("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDbdBQ/Txzvq0nrcGefei7PqtCmeCQfZV+rJ/+SrQWZ7")?
+    let ec = PublicKey.parse_line("ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBHNUddnO4Qp3h0XEcahX80ERKyzT5awMxKBNJHGjeFPsJHvqoTY0V0zSNbOEvUm3K3CVbk6QhZHpZotbwFVNdms=")?
+    let rsa = PublicKey.parse_line("ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQDR8rBDgZpYp1xUGPCWQvgpi5/PVoAZEjnzWzj3vMBmAcpJ9M94d7KNg23JVuCoFDEmL+eMuMQHR9mV4mRqCN7kX+KcEk5FuWnHRInWWQcn+hR0HoxsZWQvXoOTJty5WzrPcicQLstUUQAF8CXx3jRnE7BxlOEDD9/7KZHBvgMclO4lrWIyUOG4Sq7pduOXAT+eDhy/vGdLTIlvOhqNv3nnPT43tUayT2BFH1vTnnFMb3EZDm9o445a0bu/r6FIAJ/Jya2ayWvhyJr1qIklGam6SUoB0EJWNo5QmqCxfZaG4S5YyTt5kVmOvAqY6aEWx9MJOMmRKnLbdsygX2k4Evaz")?
+    for (host, port, with_ed, with_ec) in [
+        ("web.lan", 22u32, "trusted", "changed 3"),
+        ("WEB.lan", 22u32, "trusted", "changed 3"),
+        ("10.0.0.5", 22u32, "trusted", "changed 3"),
+        ("web.lan", 2222u32, "changed 4", "trusted"),
+        ("web.lan", 2223u32, "unknown", "unknown"),
+        ("a.b.corp", 22u32, "trusted", "changed 5"),
+        ("bad.corp", 22u32, "unknown", "unknown"),
+        ("web1.lan", 22u32, "changed 9", "trusted"),
+        ("hidden.example", 22u32, "trusted", "changed 10"),
+        ("hidden.example", 2200u32, "changed 11", "trusted"),
+        ("other", 22u32, "unknown", "unknown"),
+    ] {
+        assert answer(known(text, host, port, ed)) == with_ed
+        assert answer(known(text, host, port, ec)) == with_ec
+        assert answer(known(text, host, port, rsa)) == "revoked"
+    }
+    assert known_types(text, "web.lan", 22) == ["ssh-ed25519"]
+    let added: str = "$text\n${known_line("New.host", 2022, ec)}\n"
+    assert answer(known(added, "new.host", 2022, ec)) == "trusted"
+    assert forget(added, "NEW.host", 2022) == "$text\n"
+    assert answer(known(forget(text, "web.lan", 22), "web.lan", 22, ed)) == "unknown"
+}
