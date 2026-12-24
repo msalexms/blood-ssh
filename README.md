@@ -139,8 +139,8 @@ A server that has nothing newer is refused.
   key files or hardware keys.
 - It doesn't talk to `ssh-agent` to log in: it uses the key files you give it.
 - Tested by hand on Windows against OpenSSH 9.7 and [AsyncSSH](https://github.com/ronf/asyncssh), with
-  each algorithm above. On Linux, every change runs the tests and the example above against OpenSSH,
-  but not yet each algorithm, a tunnel or a jump host.
+  every algorithm above but `hmac-sha1-etm` and P-384 host keys. On Linux, every change runs the tests and the example above against OpenSSH,
+  but not yet every algorithm, a tunnel or a jump host.
 
 ## Develop
 
