@@ -31,6 +31,7 @@ struct Channel {
     /// How much the server may still send, and what we have taken since we last said so.
     allowed: u64
     taken: u64
+    held: bool
     /// Data that waits for room.
     outbox: std.bytes.Bytes
     eof_wanted: bool
@@ -72,6 +73,7 @@ priv fn Client.new_channel(mut c: Client) -> u32 {
         piece: 0
         allowed: WINDOW.to_u64()
         taken: 0
+        held: false
         outbox: std.bytes.Bytes.new()
         eof_wanted: false
         eof_sent: false
@@ -271,11 +273,20 @@ priv fn Client.flush(mut c: Client, i: u64) needs { std.sys.Random } fails { Ssh
     }
 }
 
+/// While `on`, the server isn't allowed to send more on this channel than the few megabytes it may
+/// already: for when what comes can't be passed on as fast.
+pub fn Client.hold(mut c: Client, channel: u32, on: bool) needs { std.sys.Random } fails { SshError } {
+    let .Some(i) = c.find(channel) else { return }
+    if c.channels[i].held == on { return }
+    c.channels[i].held = on
+    if !on { c.consumed(channel, 0)? }
+}
+
 /// The data of an event has been taken: the server may send as much again.
 fn Client.consumed(mut c: Client, channel: u32, size: u64) needs { std.sys.Random } fails { SshError } {
     let .Some(i) = c.find(channel) else { return }
     c.channels[i].taken += size
-    if c.channels[i].taken < WINDOW.to_u64() / 4 || c.channels[i].close_sent { return }
+    if c.channels[i].held || c.channels[i].taken < WINDOW.to_u64() / 4 || c.channels[i].close_sent { return }
     let more = std.bytes.Bytes.new()
     more.push_u32_be(c.channels[i].taken.to_u32())
     c.channels[i].allowed += c.channels[i].taken

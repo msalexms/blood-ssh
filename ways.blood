@@ -67,6 +67,13 @@ pub fn Login.refused(mut l: Login, mut c: Client, methods: [str]) -> bool needs 
 /// Adds one more thing to try.
 pub fn Login.add(mut l: Login, move way: Way) { l.ways.push(way) }
 
+/// Adds something to try before the rest. Only before `start`.
+pub fn Login.first(mut l: Login, move way: Way) {
+    let rest = std.mem.replace(mut l.ways, Vec.new<Way>())
+    l.ways.push(way)
+    for one in rest { l.ways.push(one.clone()) }
+}
+
 /// Answers a question for the password. False when it isn't that: show the questions to the person
 /// and call `Client.answer`. A code of one use is never answered with the password, which could
 /// lock the account.
