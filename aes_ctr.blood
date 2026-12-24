@@ -15,20 +15,33 @@ pub struct AesCtr {
 /// Eight bits of 64 bytes at a time: bit `i` of every byte is in word `i`.
 priv struct Planes { b: [u64; 8] }
 
-/// The S-box over 64 bytes at once: the inverse in GF(2^8) as x^254, then the affine map.
+/// The S-box over 64 bytes at once: the inverse, then the affine map.
 priv fn sub_planes(x: Planes) -> Planes {
-    let x2 = square(x)
-    let x3 = times(x2, x)
-    let x12 = square(square(x3))
-    let x15 = times(x12, x3)
-    let x240 = square(square(square(square(x15))))
-    let inv = times(times(x240, x12), x2)
+    let inv = invert(x)
     let out = Planes { b: [0u64; 8] }
     for i in 0..8u64 {
         out.b[i] = inv.b[i] ^ inv.b[(i + 4) % 8] ^ inv.b[(i + 5) % 8] ^ inv.b[(i + 6) % 8] ^ inv.b[(i + 7) % 8]
     }
     for i in [0u64, 1u64, 5u64, 6u64] { out.b[i] = ~out.b[i] }
     out
+}
+
+/// The S-box the other way: the affine map undone, then the inverse.
+priv fn unsub_planes(s: Planes) -> Planes {
+    let out = Planes { b: [0u64; 8] }
+    for i in 0..8u64 { out.b[i] = s.b[(i + 2) % 8] ^ s.b[(i + 5) % 8] ^ s.b[(i + 7) % 8] }
+    for i in [0u64, 2u64] { out.b[i] = ~out.b[i] }
+    invert(out)
+}
+
+/// The inverse in GF(2^8), as x^254.
+priv fn invert(x: Planes) -> Planes {
+    let x2 = square(x)
+    let x3 = times(x2, x)
+    let x12 = square(square(x3))
+    let x15 = times(x12, x3)
+    let x240 = square(square(square(square(x15))))
+    times(times(x240, x12), x2)
 }
 
 /// The product in GF(2^8) modulo x^8 + x^4 + x^3 + x + 1.
@@ -58,12 +71,14 @@ priv fn reduce(w: [u64; 15]) -> Planes {
 }
 
 /// Replaces each of the first `n` (64 at most) bytes with its S-box value.
-priv fn sub_bytes(mut s: [u8], n: u64) {
+priv fn sub_bytes(mut s: [u8], n: u64) { through_box(mut s, n, false) }
+
+priv fn through_box(mut s: [u8], n: u64, back: bool) {
     let p = Planes { b: [0u64; 8] }
     for at in 0..n {
         for i in 0..8u64 { p.b[i] = p.b[i] | (((s[at] >> i.to_u8()) & 1).to_u64() << at) }
     }
-    let q = sub_planes(p)
+    let q = if back { unsub_planes(p) } else { sub_planes(p) }
     for at in 0..n {
         let v: u8 = 0
         for i in 0..8u64 { v = v | (((q.b[i] >> at) & 1).to_u8() << i.to_u8()) }
@@ -76,8 +91,8 @@ priv fn double(b: u8) -> u8 {
     ((b & 0x7F) << 1) ^ carry
 }
 
-/// `key` has 16, 24 or 32 bytes and `iv` 16.
-pub fn AesCtr.new(key: [u8], iv: [u8]) -> AesCtr requires (key.len() == 16 || key.len() == 24 || key.len() == 32) && iv.len() == 16 {
+/// The round keys and how many rounds there are (FIPS 197, section 5.2).
+priv fn expand(key: [u8]) -> ([u8; 240], u64) {
     let words: u64 = key.len() / 4
     let rounds: u64 = words + 6
     let w: [u8; 240] = [0u8; 240]
@@ -95,6 +110,12 @@ pub fn AesCtr.new(key: [u8], iv: [u8]) -> AesCtr requires (key.len() == 16 || ke
         }
         for k in 0..4u64 { w[4 * i + k] = w[4 * (i - words) + k] ^ t[k] }
     }
+    (w, rounds)
+}
+
+/// `key` has 16, 24 or 32 bytes and `iv` 16.
+pub fn AesCtr.new(key: [u8], iv: [u8]) -> AesCtr requires (key.len() == 16 || key.len() == 24 || key.len() == 32) && iv.len() == 16 {
+    let (w, rounds) = expand(key)
     let counter: [u8; 16] = [0u8; 16]
     for i in 0..16u64 { counter[i] = iv[i] }
     AesCtr { round_keys: w, rounds, counter, stream: [0u8; 128], used: 128 }
@@ -146,4 +167,43 @@ priv fn AesCtr.refill(mut c: AesCtr) {
         for i in 0..64u64 { c.stream[64 * half + i] = s[i] }
     }
     c.used = 0
+}
+
+/// Decrypts AES-CBC in place, as old key files need it. `data` is whole blocks.
+fn aes_cbc_open(key: [u8], iv: [u8], mut data: [u8]) requires (key.len() == 16 || key.len() == 24 || key.len() == 32) && iv.len() == 16 && data.len() % 16 == 0 {
+    let (w, rounds) = expand(key)
+    let before: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { before[i] = iv[i] }
+    for block in 0..data.len() / 16 {
+        let s: [u8; 16] = [0u8; 16]
+        for i in 0..16u64 { s[i] = data[16 * block + i] ^ w[16 * rounds + i] }
+        for n in 0..rounds {
+            let round: u64 = rounds - 1 - n
+            let t: [u8; 16] = [0u8; 16]
+            for col in 0..4u64 {
+                for r in 0..4u64 { t[4 * ((col + r) % 4) + r] = s[4 * col + r] }
+            }
+            through_box(mut t, 16, true)
+            for i in 0..16u64 { t[i] = t[i] ^ w[16 * round + i] }
+            if round > 0 {
+                for col in 0..4u64 {
+                    // 14, 11, 13 and 9 in GF(2^8), from doublings.
+                    let a: [u8; 4] = [t[4 * col], t[4 * col + 1], t[4 * col + 2], t[4 * col + 3]]
+                    let sum: u8 = a[0] ^ a[1] ^ a[2] ^ a[3]
+                    let nine: u8 = double(double(double(sum))) ^ sum
+                    for r in 0..4u64 {
+                        let near: u8 = double(a[r] ^ a[(r + 1) % 4])
+                        let far: u8 = double(double(a[r] ^ a[(r + 2) % 4]))
+                        t[4 * col + r] = nine ^ a[r] ^ near ^ far
+                    }
+                }
+            }
+            s = t
+        }
+        for i in 0..16u64 {
+            let c: u8 = data[16 * block + i]
+            data[16 * block + i] = s[i] ^ before[i]
+            before[i] = c
+        }
+    }
 }

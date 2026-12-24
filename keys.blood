@@ -1,0 +1,202 @@
+/// Public keys and signatures: RFC 4253, section 6.6; RFC 5656 (ECDSA); RFC 8332 (RSA with SHA-2);
+/// RFC 8709 (Ed25519). RSA with SHA-1 and DSA are left out: RFC 8332 and RFC 9142 retire them.
+namespace ssh
+
+/// A public key as it travels.
+pub struct PublicKey {
+    /// `ssh-ed25519`, `ecdsa-sha2-nistp256`, `ssh-rsa`...
+    pub algorithm: str
+    pub blob: Vec<u8>
+}
+
+/// The number inside a private key.
+enum Secret {
+    Ed25519 { seed: Vec<u8> }
+    Ecdsa { curve: str, d: Vec<u8> }
+    Rsa { n: Vec<u8>, e: Vec<u8>, d: Vec<u8> }
+}
+
+/// A private key, ready to sign.
+pub struct PrivateKey {
+    pub public: PublicKey
+    pub comment: str
+    priv secret: Secret
+}
+
+/// The smallest and the largest RSA keys taken, in bits.
+const RSA_MIN: u64 = 2048
+const RSA_MAX: u64 = 16384
+
+/// Reads the bytes of a public key and checks that they make sense.
+pub fn PublicKey.parse(blob: [u8]) -> PublicKey fails { SshError } {
+    let at: u64 = 0
+    let algorithm = get_text(blob, mut at)?
+    match algorithm {
+        "ssh-ed25519" => {
+            if get_string(blob, mut at)?.len() != 32 { fail SshError.Key { message: "bad Ed25519 key" } }
+        },
+        "ssh-rsa" => {
+            let _ = get_mpint(blob, mut at)?
+            let bits: u64 = 8 * get_mpint(blob, mut at)?.len()
+            if bits < RSA_MIN || bits > RSA_MAX { fail SshError.Key { message: "RSA key of $bits bits: it must have from 2048 to 16384" } }
+        },
+        "ecdsa-sha2-nistp256" | "ecdsa-sha2-nistp384" | "ecdsa-sha2-nistp521" => {
+            let name = get_text(blob, mut at)?
+            if algorithm != "ecdsa-sha2-$name" { fail SshError.Key { message: "the key says two curves" } }
+            let _ = curve(name)?.point(get_string(blob, mut at)?.view_of())?
+        },
+        _ => fail SshError.Key { message: "keys of type $algorithm aren't supported" },
+    }
+    if at != blob.len() { fail SshError.Key { message: "the key has something after it" } }
+    PublicKey { algorithm, blob: blob.to_vec() }
+}
+
+/// Reads `ssh-ed25519 AAAA... comment`, as in `authorized_keys`, `known_hosts` and `.pub` files.
+pub fn PublicKey.parse_line(line: str) -> PublicKey fails { SshError } {
+    let words = Vec.new<str>()
+    for word in line.trim().split(" ") { if !word.is_empty() { words.push(word.clone()) } }
+    if words.len() < 2 { fail SshError.Key { message: "it isn't a public key" } }
+    let blob = try { std.enc.base64_decode_vec(std.bytes.of_str(words[1]), .Standard)? } catch { _ => fail SshError.Key { message: "the key isn't in base64" } }
+    let key = PublicKey.parse(blob.view_of())?
+    if key.algorithm != words[0] { fail SshError.Key { message: "the key says two types" } }
+    key
+}
+
+/// `ssh-ed25519 AAAA...`
+pub fn PublicKey.line(k: PublicKey) -> str { "${k.algorithm} ${std.enc.base64_str(k.blob.view_of(), .Standard)}" }
+
+/// `SHA256:...`, as OpenSSH shows it.
+pub fn PublicKey.fingerprint(k: PublicKey) -> str {
+    let text = std.enc.base64_str(Hash.Sha256.of(k.blob.view_of()).view_of(), .Standard)
+    while text.ends_with("=") { text = text[0..text.len() - 1].clone() }
+    "SHA256:$text"
+}
+
+/// The signature algorithms a type of key can use, the best one first.
+fn signature_names(key_type: str) -> Vec<str> {
+    if key_type == "ssh-rsa" { ["rsa-sha2-512", "rsa-sha2-256"].to_vec() } else { [key_type.clone()].to_vec() }
+}
+
+fn array32(data: [u8]) -> [u8; 32] requires data.len() >= 32 {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = data[i] }
+    out
+}
+
+/// The padded digest of RSASSA-PKCS1-v1_5 (RFC 8017, section 9.2), `size` bytes long.
+priv fn rsa_block(algorithm: str, message: [u8], size: u64) -> Vec<u8> fails { SshError } {
+    let (prefix, digest) = match algorithm {
+        "rsa-sha2-256" => ("3031300d060960864801650304020105000420", Hash.Sha256.of(message)),
+        "rsa-sha2-512" => ("3051300d060960864801650304020305000440", Hash.Sha512.of(message)),
+        _ => fail broken("unknown RSA signature"),
+    }
+    let info = hex_bytes(prefix)?
+    let out = Vec.with_capacity<u8>(size)
+    out.push(0)
+    out.push(1)
+    for _ in 0..size - 3 - info.len() - digest.len() { out.push(255) }
+    out.push(0)
+    for b in info { out.push(b) }
+    for b in digest { out.push(b) }
+    out
+}
+
+/// Whether `signature`, with its algorithm in front as it travels, is this key's over `message`.
+/// `algorithm` is the only one accepted.
+pub fn PublicKey.verify(k: PublicKey, algorithm: str, message: [u8], signature: [u8]) -> bool {
+    try { check(k, algorithm, message, signature)? } catch { _ => false }
+}
+
+priv fn check(k: PublicKey, algorithm: str, message: [u8], signature: [u8]) -> bool fails { SshError } {
+    let at: u64 = 0
+    if get_text(signature, mut at)? != algorithm || !has_name(signature_names(k.algorithm).view_of(), algorithm) { return false }
+    let sig = get_string(signature, mut at)?
+    if at != signature.len() { return false }
+    let from: u64 = 0
+    let blob: [u8] = k.blob.view_of()
+    let _ = get_string(blob, mut from)?
+    match k.algorithm {
+        "ssh-ed25519" => {
+            let key = get_string(blob, mut from)?
+            if key.len() != 32 || sig.len() != 64 { return false }
+            std.crypto.ed25519_verify_bytes(array32(key.view_of()), message, sig.view_of()) is .Valid
+        },
+        "ssh-rsa" => {
+            let e = get_mpint(blob, mut from)?
+            let n = get_mpint(blob, mut from)?
+            // A signature may come with zeros missing in front (RFC 8332, section 3).
+            if sig.len() > n.len() { return false }
+            let got = mod_pow(sig.view_of(), e.view_of(), n.view_of())?
+            std.crypto.ct_eq(got.view_of(), rsa_block(algorithm, message, n.len())?.view_of())
+        },
+        _ => {
+            let c = curve(get_text(blob, mut from)?)?
+            let point = get_string(blob, mut from)?
+            let inner: u64 = 0
+            let r = get_mpint(sig.view_of(), mut inner)?
+            let s = get_mpint(sig.view_of(), mut inner)?
+            inner == sig.len() && c.verify(point.view_of(), message, r.view_of(), s.view_of())
+        },
+    }
+}
+
+/// Signs `message` and puts the algorithm in front, as it travels. For an RSA key `algorithm` is
+/// `rsa-sha2-256` or `rsa-sha2-512`; for the others, the type of the key.
+pub fn PrivateKey.sign(k: PrivateKey, algorithm: str, message: [u8]) -> Vec<u8> fails { SshError } {
+    if !has_name(signature_names(k.public.algorithm).view_of(), algorithm) { fail broken("the key can't sign with $algorithm") }
+    let sig = std.bytes.Bytes.new()
+    match k.secret {
+        .Ed25519 { seed } => sig.push_bytes(std.crypto.ed25519_sign_bytes(array32(seed.view_of()), message)),
+        .Ecdsa { curve: name, d } => {
+            let (r, s) = curve(name)?.sign(d.view_of(), message)?
+            put_mpint(mut sig, r.view_of())
+            put_mpint(mut sig, s.view_of())
+        },
+        .Rsa { n, e, d } => {
+            let block = rsa_block(algorithm, message, n.len())?
+            let made = mod_pow(block.view_of(), d.view_of(), n.view_of())?
+            // A wrong result would give the key away, so it is checked before it goes out.
+            if mod_pow(made.view_of(), e.view_of(), n.view_of())? != block { fail SshError.Key { message: "the RSA key doesn't fit together" } }
+            sig.push_bytes(made.view_of())
+        },
+    }
+    let out = std.bytes.Bytes.new()
+    put_text(mut out, algorithm)
+    put_string(mut out, sig.view_of())
+    out.into_vec()
+}
+
+fn ed25519_public_key(seed: [u8]) -> PublicKey {
+    let blob = std.bytes.Bytes.new()
+    put_text(mut blob, "ssh-ed25519")
+    put_string(mut blob, std.crypto.ed25519_public(array32(seed)))
+    PublicKey { algorithm: "ssh-ed25519", blob: blob.into_vec() }
+}
+
+fn ecdsa_public_key(name: str, d: [u8]) -> PublicKey fails { SshError } {
+    let blob = std.bytes.Bytes.new()
+    put_text(mut blob, "ecdsa-sha2-$name")
+    put_text(mut blob, name)
+    put_string(mut blob, curve(name)?.public(d)?.view_of())
+    PublicKey { algorithm: "ecdsa-sha2-$name", blob: blob.into_vec() }
+}
+
+fn rsa_public_key(n: [u8], e: [u8]) -> PublicKey fails { SshError } {
+    let blob = std.bytes.Bytes.new()
+    put_text(mut blob, "ssh-rsa")
+    put_mpint(mut blob, e)
+    put_mpint(mut blob, n)
+    PublicKey.parse(blob.view_of())?
+}
+
+fn private_of(move secret: Secret, comment: str) -> PrivateKey fails { SshError } {
+    let public = match secret {
+        .Ed25519 { seed } => {
+            if seed.len() != 32 { fail SshError.Key { message: "bad Ed25519 key" } }
+            ed25519_public_key(seed.view_of())
+        },
+        .Ecdsa { curve: name, d } => ecdsa_public_key(name, d.view_of())?,
+        .Rsa { n, e, .. } => rsa_public_key(n.view_of(), e.view_of())?,
+    }
+    PrivateKey { public, comment: comment.clone(), secret }
+}

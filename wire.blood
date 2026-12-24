@@ -12,6 +12,8 @@ pub enum SshError {
     HostKey { message: str }
     /// A key file that can't be used.
     Key { message: str }
+    /// The key file is encrypted, and it came without a passphrase or with another one.
+    Passphrase { wrong: bool }
     /// The server ended the connection, with its reason.
     Disconnected { code: u32, message: str }
     /// The connection itself failed.
