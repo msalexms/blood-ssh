@@ -101,7 +101,8 @@ events. It works the same over a socket, inside another connection or in a test.
 | Socket | `dial`, or your own |
 
 For files, open the `sftp` subsystem and give its channel to
-[blood-sftp](https://github.com/msalexms/blood-sftp) as a `Stream`.
+[blood-sftp](https://github.com/msalexms/blood-sftp) as a `Stream`: it has
+[a whole example](https://github.com/msalexms/blood-sftp/tree/main/examples/over_ssh).
 
 ## Algorithms
 
@@ -137,8 +138,9 @@ A server that has nothing newer is refused.
 - No compression, certificates, host-based login, X11 forwarding, post-quantum key exchange, PuTTY
   key files or hardware keys.
 - It doesn't talk to `ssh-agent` to log in: it uses the key files you give it.
-- Tested on Windows against OpenSSH 9.7 and [AsyncSSH](https://github.com/ronf/asyncssh). It has no
-  code for one system in particular, and compiles for Linux, but hasn't been run there yet.
+- Tested by hand on Windows against OpenSSH 9.7 and [AsyncSSH](https://github.com/ronf/asyncssh), with
+  each algorithm above. On Linux, every change runs the tests and the example above against OpenSSH,
+  but not yet each algorithm, a tunnel or a jump host.
 
 ## Develop
 
