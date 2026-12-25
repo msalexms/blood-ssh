@@ -1,11 +1,29 @@
+<p align="center"><img src=".github/header.svg" alt="blood-ssh: SSH 2 client written from the RFCs, with no external program" width="100%"></p>
+
 # blood-ssh
 
-**SSH 2 for Blood, written from the RFCs.** A client with its own key exchange, ciphers, logins and channels: terminals, commands, SFTP, tunnels and jump hosts. It runs no `ssh` program and links no C library. No dependencies.
+[![CI](https://github.com/msalexms/blood-ssh/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/msalexms/blood-ssh/actions/workflows/test.yml) [![Release](https://img.shields.io/github/v/release/msalexms/blood-ssh?color=d3202f)](https://github.com/msalexms/blood-ssh/releases) ![Blood 0.0.19](https://img.shields.io/badge/Blood-0.0.19-d3202f) ![Platforms: Linux, Windows](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-grey) [![Licence: MIT](https://img.shields.io/badge/licence-MIT-grey)](LICENSE)
+
+**An SSH 2 client for Blood, written from the RFCs.**
+
+It has its own key exchange, ciphers, logins and channels, for terminals, commands, SFTP, tunnels and
+jump hosts. It runs no `ssh` program, links no C library and has no dependencies. The protocol does no
+I/O of its own, so it works over a socket, inside another connection or in a test.
 
 Requires Blood 0.0.19. Blood is pre-alpha, so expect this library to change with it.
 
 > Nobody has audited this code, nor the cryptography of Blood's standard library that it uses.
 > Think twice before trusting it with servers that matter.
+
+## Features
+
+- Password, public key, keyboard-interactive and expired-password logins, and `Login` to try several in order.
+- Terminals, commands and subsystems such as `sftp`, several channels on one connection.
+- Tunnels in both directions, agent forwarding and jump hosts (`Route`, as `ssh -J`).
+- Reads and writes OpenSSH `known_hosts`, including hashed names and revoked keys.
+- Reads Ed25519, ECDSA and RSA private keys in OpenSSH, PKCS#8 and PEM files.
+- Strict key exchange, and new keys after 1 GiB or 2^31 packets, or when you call `rekey`.
+- Flow control you can steer: `waiting` and `hold`.
 
 ## Install
 
@@ -19,7 +37,7 @@ deps: [
 
 Then run `blood pkg lock`.
 
-## Use
+## Quick start
 
 This runs a command on a server and prints what it says:
 
@@ -82,13 +100,28 @@ fn run(host: str, port: u32, user: str, password: str, command: str) needs { std
 ```
 
 `Client` does no I/O: you give it the bytes that arrive, send the ones it gives, and look at its
-events. It works the same over a socket, inside another connection or in a test.
+events.
+
+## Guide
+
+### The server's key
+
+After the key exchange comes `Event.HostKey`. Compare the key with what you know (`known` answers
+`Unknown`, `Trusted`, `Changed` or `Revoked`) and call `trust` only if it is right; nothing else goes
+on until then. `known_types` in `Options` asks the server first for the types of key you already have.
+
+### Files
+
+For files, open the `sftp` subsystem and give its channel to
+[blood-sftp](https://github.com/msalexms/blood-sftp) as a `Stream`: it has
+[a whole example](https://github.com/msalexms/blood-sftp/tree/main/examples/over_ssh).
 
 ## API
 
 | Area | API |
 | --- | --- |
 | Connection | `Client.new`, `receive`, `take_output`, `next_event`, `ping`, `rekey`, `disconnect` |
+| About it | `server`, `algorithms`, `session_id`, `is_logged_in` |
 | Server's key | `Event.HostKey` and `trust`; `known`, `known_types`, `known_line`, `forget` for `known_hosts` files |
 | Login | `login_password`, `login_key`, `login_interactive` and `answer`, `login_new_password`, `login_none` |
 | Login in order | `Login` tries each `Way` that the server takes, and says when to ask the person |
@@ -100,33 +133,40 @@ events. It works the same over a socket, inside another connection or in a test.
 | Jump hosts | `Route`: each connection goes inside the one before, as `ssh -J` |
 | Socket | `dial`, or your own |
 
-For files, open the `sftp` subsystem and give its channel to
-[blood-sftp](https://github.com/msalexms/blood-sftp) as a `Stream`: it has
-[a whole example](https://github.com/msalexms/blood-sftp/tree/main/examples/over_ssh).
+## Platforms
 
-## Algorithms
-
-| | Offered, the preferred one first |
+| System | How it is tested |
 | --- | --- |
-| Key exchange | `curve25519-sha256`, `ecdh-sha2-nistp256`, `384` and `521`, `diffie-hellman-group16-sha512`, `group18-sha512`, `group-exchange-sha256`, `group14-sha256` |
-| Host keys | `ssh-ed25519`, `ecdsa-sha2-nistp256`, `384` and `521`, `rsa-sha2-512`, `rsa-sha2-256` |
-| Ciphers | `chacha20-poly1305@openssh.com`, `aes256-gcm@openssh.com`, `aes128-gcm@openssh.com`, `aes256-ctr`, `aes192-ctr`, `aes128-ctr` |
-| MACs | `hmac-sha2-256` and `512`, `hmac-sha1`, each also as `-etm@openssh.com` |
-
-Private keys: Ed25519, ECDSA and RSA, in OpenSSH, PKCS#8 and PEM files, with or without a
-passphrase. RSA from 2048 bits.
+| Linux | every change runs the tests and the example above against OpenSSH; not yet every algorithm, a tunnel or a jump host |
+| Windows | by hand against OpenSSH 9.7 and [AsyncSSH](https://github.com/ronf/asyncssh), with every algorithm below but `hmac-sha1-etm` and P-384 host keys |
 
 ## Standards
 
-| Document | What it is |
+Algorithms offered, the preferred one first:
+
+| | |
 | --- | --- |
-| [RFC 4250](https://www.rfc-editor.org/rfc/rfc4250) to [4254](https://www.rfc-editor.org/rfc/rfc4254) | numbers, architecture, login, transport and channels |
+| Key exchange | `curve25519-sha256` (also as `@libssh.org`), `ecdh-sha2-nistp256`, `384` and `521`, `diffie-hellman-group16-sha512`, `group18-sha512`, `group-exchange-sha256`, `group14-sha256` |
+| Host keys and user keys | `ssh-ed25519`, `ecdsa-sha2-nistp256`, `384` and `521`, `rsa-sha2-512`, `rsa-sha2-256` |
+| Ciphers | `chacha20-poly1305@openssh.com`, `aes256-gcm@openssh.com`, `aes128-gcm@openssh.com`, `aes256-ctr`, `aes192-ctr`, `aes128-ctr` |
+| MACs, for the `-ctr` ciphers | `hmac-sha2-256-etm@openssh.com`, `hmac-sha2-512-etm@openssh.com`, `hmac-sha2-256`, `hmac-sha2-512`, `hmac-sha1-etm@openssh.com`, `hmac-sha1` |
+| Compression | `none` |
+
+| Document | What it is used for |
+| --- | --- |
+| [RFC 4250](https://www.rfc-editor.org/rfc/rfc4250), [4251](https://www.rfc-editor.org/rfc/rfc4251) | numbers, architecture and data types |
+| [RFC 4252](https://www.rfc-editor.org/rfc/rfc4252) | login: `none`, `password` and `publickey`; not `hostbased` |
+| [RFC 4253](https://www.rfc-editor.org/rfc/rfc4253) | transport |
+| [RFC 4254](https://www.rfc-editor.org/rfc/rfc4254) | sessions, pseudo-terminals and TCP forwarding; not X11 |
 | [RFC 4256](https://www.rfc-editor.org/rfc/rfc4256) | keyboard-interactive |
 | [RFC 4344](https://www.rfc-editor.org/rfc/rfc4344) | counter mode, and when to change keys |
-| [RFC 4419](https://www.rfc-editor.org/rfc/rfc4419), [8268](https://www.rfc-editor.org/rfc/rfc8268), [5656](https://www.rfc-editor.org/rfc/rfc5656), [8731](https://www.rfc-editor.org/rfc/rfc8731) | key exchanges |
-| [RFC 8308](https://www.rfc-editor.org/rfc/rfc8308), [8332](https://www.rfc-editor.org/rfc/rfc8332), [8709](https://www.rfc-editor.org/rfc/rfc8709) | extension negotiation, RSA with SHA-2, Ed25519 |
+| [RFC 4419](https://www.rfc-editor.org/rfc/rfc4419), [5656](https://www.rfc-editor.org/rfc/rfc5656), [8268](https://www.rfc-editor.org/rfc/rfc8268), [8731](https://www.rfc-editor.org/rfc/rfc8731) | group exchange (2048 to 8192 bits), ECDH and ECDSA on the NIST curves, fixed groups 14, 16 and 18, Curve25519 |
+| [RFC 8308](https://www.rfc-editor.org/rfc/rfc8308), [8332](https://www.rfc-editor.org/rfc/rfc8332), [8709](https://www.rfc-editor.org/rfc/rfc8709) | extension negotiation (`server-sig-algs`), RSA with SHA-2, Ed25519 |
+| [RFC 6668](https://www.rfc-editor.org/rfc/rfc6668) | HMAC with SHA-2 |
+| [RFC 6979](https://www.rfc-editor.org/rfc/rfc6979) | ECDSA signatures without random numbers |
 | [RFC 9142](https://www.rfc-editor.org/rfc/rfc9142) | which key exchanges are still advisable |
-| [OpenSSH's PROTOCOL](https://github.com/openssh/openssh-portable/blob/master/PROTOCOL) | its ciphers and MACs, strict key exchange (against Terrapin), keepalive and agent forwarding |
+| [OpenSSH's PROTOCOL](https://github.com/openssh/openssh-portable/blob/master/PROTOCOL) | its AES-GCM and ChaCha20 ciphers, its `-etm` MACs, strict key exchange (against Terrapin), keepalive and agent forwarding |
+| [PROTOCOL.key](https://github.com/openssh/openssh-portable/blob/master/PROTOCOL.key), [RFC 5958](https://www.rfc-editor.org/rfc/rfc5958), [8018](https://www.rfc-editor.org/rfc/rfc8018), [5915](https://www.rfc-editor.org/rfc/rfc5915) | private key files: OpenSSH, PKCS#8 (also encrypted with PBES2), EC |
 
 What the RFCs name and this library leaves out on purpose, because it is no longer safe: `3des-cbc`
 and the other CBC ciphers, `ssh-dss`, `ssh-rsa` signatures with SHA-1 and the SHA-1 key exchanges.
@@ -136,18 +176,22 @@ A server that has nothing newer is refused.
 
 - Client only.
 - No compression, certificates, host-based login, X11 forwarding, post-quantum key exchange, PuTTY
-  key files or hardware keys.
+  key files or hardware keys. `@cert-authority` lines of `known_hosts` are skipped.
 - It doesn't talk to `ssh-agent` to log in: it uses the key files you give it.
-- Tested by hand on Windows against OpenSSH 9.7 and [AsyncSSH](https://github.com/ronf/asyncssh), with
-  every algorithm above but `hmac-sha1-etm` and P-384 host keys. On Linux, every change runs the tests and the example above against OpenSSH,
-  but not yet every algorithm, a tunnel or a jump host.
+- RSA keys from 2048 to 16384 bits.
 
-## Develop
+## Development
 
 ```sh
 blood test
 ```
 
-## License
+## Related
+
+- [blood-sftp](https://github.com/msalexms/blood-sftp): SFTP over a channel of this library.
+- [blood-tunnel](https://github.com/msalexms/blood-tunnel): reads `-L` style forwarding rules.
+- [blood-credentials](https://github.com/msalexms/blood-credentials): keeps passwords and passphrases in the system's keyring.
+
+## Licence
 
 MIT, see [LICENSE](LICENSE).
