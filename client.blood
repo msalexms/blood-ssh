@@ -31,7 +31,7 @@ const REKEY_PACKETS: u64 = 2147483648
 /// What a client offers and how it presents itself. An empty list means the library's own.
 pub struct Options {
     /// The software name in the first line, without spaces or hyphens.
-    pub software: str = "BloodSSH_0.1.0"
+    pub software: str = "BloodSSH_0.2.0"
     /// Types of the host keys already known for this server, as `ssh-ed25519`: they are asked for
     /// first, so that a server with several keys shows the one that can be compared.
     pub known_types: Vec<str> = Vec.new<str>()
@@ -72,7 +72,7 @@ pub enum Event {
     Data { channel: u32, bytes: Vec<u8> }
     /// What the program wrote to its error output.
     ErrorData { channel: u32, bytes: Vec<u8> }
-    /// The server's answer to `pty`, `shell`, `exec` or `subsystem`.
+    /// The server's answer to `pty`, `shell`, `exec`, `subsystem`, `forward_agent` or `forward_x11`.
     Accepted { channel: u32, request: str }
     Refused { channel: u32, request: str }
     ExitStatus { channel: u32, code: u32 }
@@ -87,6 +87,9 @@ pub enum Event {
     Incoming { channel: u32, host: str, port: u32, from_host: str, from_port: u32 }
     /// A program on the server wants the ssh-agent: a new open channel.
     Agent { channel: u32 }
+    /// A program on the server wants the X11 display that `forward_x11` offered on `session`, and
+    /// has shown the right cookie: a new open channel. Its `Data` already has the display's own.
+    X11 { channel: u32, session: u32, from_host: str, from_port: u32 }
     /// The answer to `ping`.
     Pong
 }
@@ -158,6 +161,7 @@ pub struct Client {
     /// Global requests waiting for their answer, in order.
     priv asked: std.VecDeque<Asked>
     priv listening: Vec<(str, u32)>
+    priv grants: Vec<Grant>
 }
 
 /// A connection that starts: its first bytes are already in the output.
@@ -193,6 +197,7 @@ pub fn Client.new(move options: Options) -> Client needs { std.sys.Random } fail
         next_channel: 0
         asked: std.VecDeque.new<Asked>()
         listening: Vec.new<(str, u32)>()
+        grants: Vec.new<Grant>()
     }
     c.output.push_str(c.version)
     c.output.push_str("\r\n")

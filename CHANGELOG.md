@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.0
+
+- X11 forwarding: `forward_x11` and `Event.X11`, off unless asked for. The server gets a random
+  cookie, which is checked and replaced in each connection.
+- `Display` reads `DISPLAY` and finds its cookie in an `.Xauthority` file, and `dial_display` connects.
+- `Event` has a new case: a `match` on it without `_` needs an arm for `X11`.
+- Fixed: a server that opened a channel with a maximum packet size of 0 could hang the client when
+  it sent data. It is now refused.
+
 ## 0.1.0
 
 The first version: an SSH 2 client with no external program.

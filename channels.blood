@@ -1,4 +1,4 @@
-/// Channels: sessions, forwarded ports and the agent, over one connection (RFC 4254), with the
+/// Channels: sessions, forwarded ports, the agent and X11, over one connection (RFC 4254), with the
 /// extensions `keepalive@openssh.com` and `auth-agent@openssh.com`.
 namespace ssh
 
@@ -43,6 +43,12 @@ struct Channel {
     /// Requests waiting for their answer, in order.
     asked: std.VecDeque<str>
     agent: bool
+    /// For X11: whether it has been let in, what has come before that, and who it is.
+    door: Door
+    setup: std.bytes.Bytes
+    sessions: Vec<u32>
+    from_host: str
+    from_port: u32
 }
 
 /// A global request waiting for its answer.
@@ -52,12 +58,12 @@ enum Asked {
     Unlisten
 }
 
-priv fn Client.find(c: Client, id: u32) -> Option<u64> {
+fn Client.find(c: Client, id: u32) -> Option<u64> {
     for i in 0..c.channels.len() { if c.channels[i].id == id { return .Some(i) } }
     .None
 }
 
-priv fn Client.place(c: Client, id: u32) -> u64 fails { SshError } {
+fn Client.place(c: Client, id: u32) -> u64 fails { SshError } {
     let .Some(i) = c.find(id) else { fail broken("there is no channel $id") }
     i
 }
@@ -82,6 +88,11 @@ priv fn Client.new_channel(mut c: Client) -> u32 {
         early: Vec.new<Vec<u8>>()
         asked: std.VecDeque.new<str>()
         agent: false
+        door: .Open
+        setup: std.bytes.Bytes.new()
+        sessions: Vec.new<u32>()
+        from_host: ""
+        from_port: 0
     })
     id
 }
@@ -137,7 +148,7 @@ priv fn Client.tell(mut c: Client, remote: u32, kind: u8, rest: [u8]) needs { st
     c.post(out.view_of())?
 }
 
-priv fn Client.ask(mut c: Client, id: u32, request: str, answer: bool, rest: [u8]) needs { std.sys.Random } fails { SshError } {
+fn Client.ask(mut c: Client, id: u32, request: str, answer: bool, rest: [u8]) needs { std.sys.Random } fails { SshError } {
     let out = std.bytes.Bytes.new()
     put_text(mut out, request)
     put_bool(mut out, answer)
@@ -373,9 +384,12 @@ priv fn Client.server_opens(mut c: Client, m: [u8]) needs { std.sys.Random } fai
     let remote: u32 = get_u32(m, mut at)?
     let room: u32 = get_u32(m, mut at)?
     let piece: u32 = get_u32(m, mut at)?
+    if piece == 0 { fail broken("a channel that takes nothing") }
     let agent: bool = false
     for one in c.channels { if one.agent { agent = true } }
     let event: Option<Event> = .None
+    let sessions = Vec.new<u32>()
+    let origin: (str, u32) = ("", 0)
     if kind == "forwarded-tcpip" {
         let host = get_text(m, mut at)?
         let port: u32 = get_u32(m, mut at)?
@@ -386,9 +400,12 @@ priv fn Client.server_opens(mut c: Client, m: [u8]) needs { std.sys.Random } fai
         if ours { event = .Some(Event.Incoming { channel: c.next_channel, host, port, from_host, from_port }) }
     } else if kind == "auth-agent@openssh.com" && agent {
         event = .Some(Event.Agent { channel: c.next_channel })
+    } else if kind == "x11" {
+        origin = (plain_text(get_text(m, mut at)?), get_u32(m, mut at)?)
+        sessions = c.x11_sessions()
     }
     let out = std.bytes.Bytes.new()
-    let .Some(told) = event else {
+    if event is .None && sessions.is_empty() {
         out.push_u32_be(1)
         put_text(mut out, "not asked for")
         put_text(mut out, "")
@@ -403,7 +420,15 @@ priv fn Client.server_opens(mut c: Client, m: [u8]) needs { std.sys.Random } fai
     c.channels[i].piece = piece.to_u64()
     for n in [id, WINDOW, CHUNK] { out.push_u32_be(n) }
     c.tell(remote, MSG_OPEN_YES, out.view_of())?
-    c.events.push_back(told)
+    if event is .Some(told) {
+        c.events.push_back(told.clone())
+        return
+    }
+    // An X11 connection is told of when it shows its cookie.
+    c.channels[i].door = .Waiting
+    c.channels[i].sessions = sessions
+    c.channels[i].from_host = origin.0.clone()
+    c.channels[i].from_port = origin.1
 }
 
 priv fn Client.channel_message(mut c: Client, kind: u8, m: [u8], i: u64, id: u32) needs { std.sys.Random } fails { SshError } {
@@ -439,6 +464,10 @@ priv fn Client.channel_message(mut c: Client, kind: u8, m: [u8], i: u64, id: u32
             let size: u64 = bytes.len()
             if size > c.channels[i].allowed { fail broken("more data than the window lets") }
             c.channels[i].allowed -= size
+            if c.channels[i].door != .Open {
+                if kind == MSG_DATA { c.x11_knock(i, bytes.view_of())? } else { c.x11_shut(i)? }
+                return
+            }
             if kind == MSG_DATA {
                 c.events.push_back(Event.Data { channel: id, bytes })
             } else if what == 1 {
@@ -447,20 +476,23 @@ priv fn Client.channel_message(mut c: Client, kind: u8, m: [u8], i: u64, id: u32
                 c.consumed(id, size)?
             }
         },
-        MSG_EOF => c.events.push_back(Event.Eof { channel: id }),
+        MSG_EOF => if c.channels[i].door == .Open { c.events.push_back(Event.Eof { channel: id }) } else { c.x11_shut(i)? },
         MSG_CLOSE => {
             if !c.channels[i].close_sent { c.tell(c.channels[i].remote, MSG_CLOSE, "")? }
+            let told: bool = c.channels[i].door == .Open
             c.drop_channel(id)
-            c.events.push_back(Event.Closed { channel: id })
+            if told { c.events.push_back(Event.Closed { channel: id }) }
         },
         MSG_REQUEST_YES | MSG_REQUEST_NO => {
             let .Some(request) = c.channels[i].asked.pop_front() else { fail broken("an answer to nothing") }
+            if request == "x11-req" { c.x11_answer(id, kind == MSG_REQUEST_YES) }
             c.events.push_back(if kind == MSG_REQUEST_YES { Event.Accepted { channel: id, request } } else { Event.Refused { channel: id, request } })
         },
         _ => {
             let request = get_text(m, mut at)?
             let wants: bool = get_bool(m, mut at)?
             let known: bool = true
+            if c.channels[i].door != .Open { request = "" }
             match request {
                 "exit-status" => c.events.push_back(Event.ExitStatus { channel: id, code: get_u32(m, mut at)? }),
                 "exit-signal" => {
@@ -480,5 +512,6 @@ priv fn Client.drop_channel(mut c: Client, id: u32) {
         let last: u64 = c.channels.len() - 1
         c.channels.swap(i, last)
         c.channels.truncate(last)
+        c.x11_over(id)
     }
 }

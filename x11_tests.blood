@@ -1,0 +1,431 @@
+namespace ssh
+
+priv fn shown(text: str) -> str {
+    try {
+        let d = Display.parse(text)?
+        let (host, port) = d.address()
+        "$host $port ${d.screen} ${d.socket() ?? "-"}"
+    } catch { _ => "bad" }
+}
+
+test "DISPLAY is read" {
+    for (text, wanted) in [
+        (":0", "127.0.0.1 6000 0 /tmp/.X11-unix/X0"),
+        (" :12.3\n", "127.0.0.1 6012 3 /tmp/.X11-unix/X12"),
+        ("unix:1", "127.0.0.1 6001 0 /tmp/.X11-unix/X1"),
+        ("localhost:10.0", "localhost 6010 0 -"),
+        ("pc.lan:2.1", "pc.lan 6002 1 -"),
+        ("10.0.0.5:0", "10.0.0.5 6000 0 -"),
+        ("[::1]:4", "::1 6004 0 -"),
+        (":59535", "127.0.0.1 65535 0 /tmp/.X11-unix/X59535"),
+    ] { assert shown(text) == wanted }
+    for text in ["", "0", "pc.lan", ":", ":.0", ":0.", ":0.0.0", ":59536", ":99999999999999999999999", ":-1", ":+1", ":0x1", ":0.4294967296", "pc::0", "::1:0", "[pc]:0", "[]:0", "[:0", "/tmp/socket:0", "tcp/pc:0", "a b:0"] {
+        assert shown(text) == "bad"
+    }
+}
+
+/// One entry of an .Xauthority file.
+priv fn entry(family: u16, fields: [[u8]]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u16_be(family)
+    for one in fields {
+        out.push_u16_be(one.len().to_u16())
+        out.push_bytes(one)
+    }
+    out.view_of().to_vec()
+}
+
+priv fn cookie_of(b: u8) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for _ in 0..16u64 { out.push(b) }
+    out
+}
+
+/// The first byte of the cookie found, 0 for none and 255 for a file that can't be read.
+priv fn found(display: str, file: [u8]) -> u8 {
+    try {
+        match Display.parse(display)?.cookie(file, "My-PC")? {
+            .Some(cookie) => cookie[0],
+            .None => 0,
+        }
+    } catch { _ => 255 }
+}
+
+test "the cookie of a display is found in .Xauthority" {
+    let name = std.bytes.of_str("MIT-MAGIC-COOKIE-1")
+    let six: [u8; 16] = [0u8; 16]
+    six[15] = 1
+    let file = std.bytes.Bytes.new()
+    file.push_bytes(entry(256, [std.bytes.of_str("other"), "2", name, cookie_of(1).view_of()]).view_of())
+    file.push_bytes(entry(256, [std.bytes.of_str("my-pc"), "2", std.bytes.of_str("XDM-AUTHORIZATION-1"), cookie_of(2).view_of()]).view_of())
+    file.push_bytes(entry(256, [std.bytes.of_str("my-pc"), "2", name, cookie_of(3).view_of()]).view_of())
+    file.push_bytes(entry(0, [[127u8, 0, 0, 1], "3", name, cookie_of(4).view_of()]).view_of())
+    file.push_bytes(entry(6, [six[0..16], "4", name, cookie_of(5).view_of()]).view_of())
+    file.push_bytes(entry(0, [[10u8, 0, 0, 5], "2", name, cookie_of(6).view_of()]).view_of())
+    file.push_bytes(entry(1, [[127u8, 0, 0, 1], "", name, cookie_of(7).view_of()]).view_of())
+    let some = file.view_of()
+    for (display, wanted) in [(":2", 3u8), ("localhost:2", 3u8), ("127.0.0.1:2", 3u8), (":3", 4u8), (":4", 5u8), ("[::1]:4", 5u8), ("10.0.0.5:2", 6u8), ("10.0.0.6:2", 0u8), ("pc.lan:2", 0u8), (":0", 0u8), (":22", 0u8)] {
+        assert found(display, some) == wanted
+    }
+    // For any host and any display.
+    let wild = entry(65535, ["", "", name, cookie_of(8).view_of()])
+    assert found("pc.lan:7", wild.view_of()) == 8 && found(":0", wild.view_of()) == 8
+    assert found(":0", "") == 0
+    for size in 1..wild.len() { assert found(":0", wild.view_of()[0..size]) == 255 }
+    assert found(":0", entry(65535, ["", "", name, "short"]).view_of()) == 255
+    assert found(":0", [255, 255, 255, 255, 1]) == 255
+}
+
+priv fn setup_packet(little: bool, name: str, cookie: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(if little { 0x6Cu8 } else { 0x42u8 })
+    out.push_byte(0)
+    for n in [11u16, 0u16, name.len().to_u16(), cookie.len().to_u16(), 0u16] { if little { out.push_u16_le(n) } else { out.push_u16_be(n) } }
+    out.push_str(name)
+    while out.len() % 4 != 0 { out.push_byte(0) }
+    out.push_bytes(cookie)
+    while out.len() % 4 != 0 { out.push_byte(0) }
+    out.view_of().to_vec()
+}
+
+test "the setup packet is checked in both byte orders" {
+    for little in [true, false] {
+        let good = setup_packet(little, "MIT-MAGIC-COOKIE-1", cookie_of(1).view_of())
+        assert good.len() == 48 && setup_shape(good.view_of()) == .Some(true)
+        for size in 0..48u64 { assert setup_shape(good.view_of()[0..size]) is .None }
+        // The first byte, the version, the sizes and the name; not the unused bytes nor the cookie.
+        for at in 0..48u64 {
+            let other = good.clone()
+            other[at] = other[at] ^ 0x80
+            let unused: bool = at == 1 || at == 10 || at == 11 || at >= 30
+            assert setup_shape(other.view_of()) == .Some(unused)
+        }
+        // Wrong sizes are refused without waiting for that much.
+        for (n, c) in [("MIT-MAGIC-COOKIE-1", 0u64), ("MIT-MAGIC-COOKIE-1", 15u64), ("MIT-MAGIC-COOKIE-1", 17u64), ("", 0u64), ("", 16u64)] {
+            assert setup_shape(setup_packet(little, n, pattern(c, 0).view_of()).view_of()[0..12]) == .Some(false)
+        }
+        let more = good.clone()
+        for b in std.bytes.of_str("next") { more.push(b) }
+        let changed = setup_with(more.view_of(), cookie_of(2).view_of())
+        let wanted = setup_packet(little, "MIT-MAGIC-COOKIE-1", cookie_of(2).view_of())
+        for b in std.bytes.of_str("next") { wanted.push(b) }
+        assert changed == wanted
+        let bare = setup_packet(little, "", "")
+        for b in std.bytes.of_str("next") { bare.push(b) }
+        assert setup_with(more.view_of(), "") == bare
+    }
+}
+
+/// A client already logged in, and the server's side of the wire in clear text.
+priv struct Pair {
+    client: Client
+    to_client: Link
+    from_client: Link
+    wire: std.bytes.Bytes
+}
+
+priv fn Pair.new() -> Pair needs { std.sys.Random } fails { SshError } {
+    let client = Client.new(Options {})?
+    let _ = client.take_output()
+    client.phase = .Idle
+    client.session = [1u8].to_vec()
+    client.logged_in = true
+    Pair { client, to_client: Link.new(), from_client: Link.new(), wire: std.bytes.Bytes.new() }
+}
+
+/// The server sends a message: its number, two or so numbers, and the rest.
+priv fn Pair.say(mut p: Pair, kind: u8, numbers: [u32], rest: [u8]) needs { std.sys.Random } fails { SshError } {
+    let m = std.bytes.Bytes.new()
+    m.push_byte(kind)
+    for n in numbers { m.push_u32_be(n) }
+    m.push_bytes(rest)
+    let out = std.bytes.Bytes.new()
+    p.to_client.seal(m.view_of(), mut out)?
+    p.client.receive(out.view_of())?
+}
+
+/// What the client has sent since the last time.
+priv fn Pair.heard(mut p: Pair) -> Vec<Vec<u8>> fails { SshError } {
+    p.wire.push_bytes(p.client.take_output().view_of())
+    let out = Vec.new<Vec<u8>>()
+    loop {
+        let .Some(m) = p.from_client.open(mut p.wire)? else { break }
+        out.push(m)
+    }
+    out
+}
+
+/// The numbers of the messages that the client has sent.
+priv fn Pair.kinds(mut p: Pair) -> Vec<u8> fails { SshError } {
+    let out = Vec.new<u8>()
+    for m in p.heard()? { out.push(m[0]) }
+    out
+}
+
+priv fn Pair.data(mut p: Pair, channel: u32, bytes: [u8]) needs { std.sys.Random } fails { SshError } {
+    let out = std.bytes.Bytes.new()
+    put_string(mut out, bytes)
+    p.say(MSG_DATA, [channel], out.view_of())?
+}
+
+priv fn Pair.open_x11(mut p: Pair) needs { std.sys.Random } fails { SshError } {
+    let out = std.bytes.Bytes.new()
+    put_text(mut out, "x11")
+    for n in [70u32, 1000000u32, 32768u32] { out.push_u32_be(n) }
+    put_text(mut out, "10.0.0.7")
+    out.push_u32_be(4321)
+    p.say(MSG_OPEN, [], out.view_of())?
+}
+
+/// Opens a session with X11 and gives its channel and the cookie that the server got. `answer` is
+/// the server's, or 0 for none.
+priv fn Pair.session(mut p: Pair, x: X11, answer: u8) -> (u32, Vec<u8>) needs { std.sys.Random } fails { SshError } {
+    let id: u32 = p.client.open_session()?
+    p.say(MSG_OPEN_YES, [id, 50 + id, 1000000, 32768], "")?
+    p.client.forward_x11(id, x)?
+    let sent = p.heard()?
+    let m = sent[sent.len() - 1].view_of()
+    let at: u64 = 1
+    assert m[0] == MSG_REQUEST && get_u32(m, mut at)? == 50 + id && get_text(m, mut at)? == "x11-req" && get_bool(m, mut at)?
+    assert get_bool(m, mut at)? == x.single && get_text(m, mut at)? == "MIT-MAGIC-COOKIE-1"
+    let cookie = get_text(m, mut at)?
+    assert cookie.len() == 32 && get_u32(m, mut at)? == x.screen && at == m.len()
+    if answer != 0 { p.say(answer, [id], "")? }
+    let _ = p.told()?
+    (id, hex_bytes(cookie)?)
+}
+
+/// The events since the last time, in short.
+priv fn Pair.told(mut p: Pair) -> str needs { std.sys.Random } fails { SshError } {
+    let out: str = ""
+    loop {
+        let .Some(event) = p.client.next_event()? else { break }
+        out.push(match event {
+            .X11 { channel, session, from_host, from_port } => "x11 $channel $session $from_host $from_port;",
+            .Data { channel, bytes } => "data $channel ${hex_of(bytes.view_of())};",
+            .Eof { channel } => "eof $channel;",
+            .Closed { channel } => "closed $channel;",
+            _ => "other;",
+        })
+    }
+    out
+}
+
+priv fn real(single: bool) -> X11 { X11 { screen: 3, single, cookie: cookie_of(9) } }
+
+priv fn good(little: bool, cookie: [u8]) -> Vec<u8> { setup_packet(little, "MIT-MAGIC-COOKIE-1", cookie) }
+
+test "an X11 connection gets the real cookie, however it is split" { provide { std.sys.Random.Fixed } { lets_in()? } }
+
+priv fn lets_in() needs { std.sys.Random } fails { SshError } {
+    for little in [true, false] {
+        for with in [true, false] {
+            let cookie = if with { cookie_of(9) } else { Vec.new<u8>() }
+            let bare = setup_packet(little, "", "")
+            let wanted: str = if with { hex_of(good(little, cookie.view_of()).view_of()) } else { hex_of(bare.view_of()) }
+            for cut in 0..50u64 {
+                let p = Pair.new()?
+                let (session, fake) = p.session(X11 { screen: 3, cookie: cookie.clone() }, MSG_REQUEST_YES)?
+                assert fake != cookie_of(9)
+                p.open_x11()?
+                assert p.kinds()? == [MSG_OPEN_YES] && p.told()? == ""
+                let whole = good(little, fake.view_of())
+                whole.push(0xAA)
+                // At 49 it comes byte by byte.
+                if cut == 49 {
+                    for i in 0..49u64 { p.data(1, whole.view_of()[i..i + 1])? }
+                    assert p.told()? == "x11 1 $session 10.0.0.7 4321;data 1 $wanted;data 1 aa;"
+                } else {
+                    p.data(1, whole.view_of()[0..cut])?
+                    assert p.told()? == (if cut == 48 { "x11 1 $session 10.0.0.7 4321;data 1 $wanted;" } else { "" })
+                    p.data(1, whole.view_of()[cut..49])?
+                    assert p.told()? == (if cut == 48 { "data 1 aa;" } else { "x11 1 $session 10.0.0.7 4321;data 1 ${wanted}aa;" })
+                }
+                // The window counts what came, not what was given.
+                assert p.client.channels[1].taken == 49
+                // Both ways, and to the end.
+                p.client.send(1, "reply")?
+                assert p.heard()? == [[MSG_DATA, 0, 0, 0, 70, 0, 0, 0, 5, 114, 101, 112, 108, 121].to_vec()]
+                p.say(MSG_EOF, [1], "")?
+                p.say(MSG_CLOSE, [1], "")?
+                assert p.told()? == "eof 1;closed 1;" && p.kinds()? == [MSG_CLOSE]
+            }
+        }
+    }
+}
+
+test "an X11 connection without the right cookie is closed and not told of" { provide { std.sys.Random.Fixed } { keeps_out()? } }
+
+priv fn keeps_out() needs { std.sys.Random } fails { SshError } {
+    let p = Pair.new()?
+    let (_, fake) = p.session(real(false), MSG_REQUEST_YES)?
+    let id: u32 = 0
+    for little in [true, false] {
+        // One bit of any byte of the cookie, the real cookie, none, and what isn't X11.
+        let tries = Vec.new<Vec<u8>>()
+        for i in 0..16u64 {
+            let other = fake.clone()
+            other[i] = other[i] ^ 1
+            tries.push(good(little, other.view_of()))
+        }
+        tries.push(good(little, cookie_of(9).view_of()))
+        tries.push(setup_packet(little, "", ""))
+        tries.push(setup_packet(little, "MIT-MAGIC-COOKIE-2", fake.view_of()))
+        tries.push([0x47u8].to_vec())
+        for one in tries {
+            p.open_x11()?
+            id += 1
+            p.data(id, one.view_of())?
+            assert p.kinds()? == [MSG_OPEN_YES, MSG_CLOSE]
+            // The right one comes too late, and nothing else on the channel is told either.
+            p.data(id, good(little, fake.view_of()).view_of())?
+            let status = std.bytes.Bytes.new()
+            put_text(mut status, "exit-status")
+            put_bool(mut status, true)
+            status.push_u32_be(0)
+            p.say(MSG_REQUEST, [id], status.view_of())?
+            p.say(MSG_EOF, [id], "")?
+            p.say(MSG_CLOSE, [id], "")?
+            assert p.kinds()?.is_empty() && p.told()? == ""
+        }
+    }
+    // It ends, or uses the other stream, before the cookie.
+    p.open_x11()?
+    p.data(id + 1, good(true, fake.view_of()).view_of()[0..40])?
+    p.say(MSG_EOF, [id + 1], "")?
+    assert p.kinds()? == [MSG_OPEN_YES, MSG_CLOSE] && p.told()? == ""
+    p.open_x11()?
+    p.say(MSG_EXTENDED, [id + 2, 1, 1], "l")?
+    assert p.kinds()? == [MSG_OPEN_YES, MSG_CLOSE] && p.told()? == ""
+    // A session's cookie still lets the next one in.
+    p.open_x11()?
+    p.data(id + 3, good(true, fake.view_of()).view_of())?
+    assert p.told()?.starts_with("x11 ${id + 3} 0 ")
+}
+
+test "X11 channels are refused unless they were asked for" { provide { std.sys.Random.Fixed } { only_when_asked()? } }
+
+priv fn only_when_asked() needs { std.sys.Random } fails { SshError } {
+    // Never asked for.
+    let p = Pair.new()?
+    p.open_x11()?
+    assert p.kinds()? == [MSG_OPEN_NO] && p.told()? == ""
+    // Asked for but not answered, and refused by the server.
+    for answer in [0u8, MSG_REQUEST_NO] {
+        let q = Pair.new()?
+        let _ = q.session(real(false), answer)?
+        q.open_x11()?
+        assert q.kinds()? == [MSG_OPEN_NO]
+    }
+    // After the session, though what is connected stays, and what was opened before may still
+    // show its cookie.
+    let r = Pair.new()?
+    let (session, fake) = r.session(real(false), MSG_REQUEST_YES)?
+    let packet = good(true, fake.view_of())
+    r.open_x11()?
+    r.data(1, packet.view_of())?
+    r.open_x11()?
+    let _ = r.kinds()?
+    r.client.close(session)?
+    r.open_x11()?
+    assert r.kinds()? == [MSG_CLOSE, MSG_OPEN_NO]
+    r.say(MSG_CLOSE, [session], "")?
+    r.open_x11()?
+    assert r.kinds()? == [MSG_OPEN_NO]
+    let _ = r.told()?
+    r.data(1, "more")?
+    r.data(2, packet.view_of())?
+    assert r.told()?.starts_with("data 1 6d6f7265;x11 2 $session ")
+    assert r.client.grants.is_empty()
+    // It can be asked for once on a session, and only with a cookie of the right size.
+    let s = Pair.new()?
+    assert try { s.client.forward_x11(0, real(false))?; false } catch { _ => true }
+    let (id, _) = s.session(real(false), MSG_REQUEST_YES)?
+    assert try { s.client.forward_x11(id, real(false))?; false } catch { _ => true }
+    let next: u32 = s.client.open_session()?
+    assert try { s.client.forward_x11(next, X11 { cookie: [1u8, 2].to_vec() })?; false } catch { _ => true }
+}
+
+test "a single X11 connection is the only one" { provide { std.sys.Random.Fixed } { only_one()? } }
+
+priv fn only_one() needs { std.sys.Random } fails { SshError } {
+    let p = Pair.new()?
+    let (_, fake) = p.session(real(true), MSG_REQUEST_YES)?
+    p.open_x11()?
+    // Not even while the first one hasn't shown its cookie.
+    p.open_x11()?
+    assert p.kinds()? == [MSG_OPEN_YES, MSG_OPEN_NO]
+    p.data(1, good(false, fake.view_of()).view_of())?
+    assert p.told()?.starts_with("x11 1 0 ")
+    p.open_x11()?
+    assert p.kinds()? == [MSG_OPEN_NO]
+    p.say(MSG_CLOSE, [1], "")?
+    p.open_x11()?
+    assert p.kinds()? == [MSG_CLOSE, MSG_OPEN_NO]
+    // Two sessions with one each: a cookie doesn't work twice.
+    let q = Pair.new()?
+    let _ = q.session(real(true), MSG_REQUEST_YES)?
+    let (_, two) = q.session(real(true), MSG_REQUEST_YES)?
+    // The random numbers of the tests are always the same ones.
+    let one = cookie_of(5)
+    q.client.grants[0].fake = one.clone()
+    q.open_x11()?
+    q.open_x11()?
+    q.open_x11()?
+    assert q.kinds()? == [MSG_OPEN_YES, MSG_OPEN_YES, MSG_OPEN_NO]
+    q.data(2, good(true, two.view_of()).view_of())?
+    assert q.told()?.starts_with("x11 2 1 ")
+    q.data(3, good(true, two.view_of()).view_of())?
+    assert q.told()? == "" && q.kinds()? == [MSG_CLOSE]
+    q.open_x11()?
+    q.data(4, good(true, one.view_of()).view_of())?
+    assert q.told()?.starts_with("x11 4 0 ")
+}
+
+test "X11 connections without a cookie have a limit" { provide { std.sys.Random.Fixed } { limits()? } }
+
+priv fn limits() needs { std.sys.Random } fails { SshError } {
+    let p = Pair.new()?
+    let (_, fake) = p.session(real(false), MSG_REQUEST_YES)?
+    for _ in 0..MAX_WAITING { p.open_x11()? }
+    let first = p.kinds()?
+    for one in first { assert one == MSG_OPEN_YES }
+    assert first.len() == MAX_WAITING
+    p.open_x11()?
+    assert p.kinds()? == [MSG_OPEN_NO]
+    p.data(1, good(true, fake.view_of()).view_of())?
+    p.open_x11()?
+    assert p.kinds()? == [MSG_OPEN_YES]
+    // Cut short anywhere, or with pieces of no size, that would never end.
+    let whole = std.bytes.Bytes.new()
+    put_text(mut whole, "x11")
+    for n in [70u32, 1000u32, 32768u32] { whole.push_u32_be(n) }
+    put_text(mut whole, "10.0.0.7")
+    whole.push_u32_be(4321)
+    for size in 0..whole.len() + 1 {
+        let q = Pair.new()?
+        let _ = q.session(real(false), MSG_REQUEST_YES)?
+        let taken: bool = try { q.say(MSG_OPEN, [], whole.view_range(0, size))?; true } catch { _ => false }
+        assert taken == (size == whole.len())
+    }
+    for at in 15..19u64 { whole.set(at, 0) }
+    assert try { p.say(MSG_OPEN, [], whole.view_of())?; false } catch { _ => true }
+}
+
+test "a display is reached over TCP" { provide { std.sys.Host } { assert reaches_display()? == "hello" } }
+
+priv fn reaches_display() -> str needs { std.sys.Net, std.sys.Dns, std.sys.Unix } fails { SshError, std.sys.IoError } {
+    // The system chooses the port, which is a display's when it is 6000 or more.
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer { std.sys.Net.close_quiet(move listener) }
+    let port: u32 = std.sys.Net.local_port(listener)?.to_u32()
+    if port < 6000 { return "hello" }
+    let ours = dial_display(Display.parse("127.0.0.1:${port - 6000}")?, 5000)?
+    defer { std.sys.Net.close_quiet(move ours) }
+    let theirs = std.sys.Net.accept(listener)?
+    defer { std.sys.Net.close_quiet(move theirs) }
+    std.sys.Net.send(ours, "hello")?
+    let got = std.bytes.Bytes.new()
+    while got.len() < 5 { if std.sys.Net.recv_upto(theirs, mut got, 16)? == 0 { break } }
+    got.into_str_lossy()
+}

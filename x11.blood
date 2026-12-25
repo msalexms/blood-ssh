@@ -1,0 +1,333 @@
+/// X11 forwarding (RFC 4254, section 6.3): programs on the server draw on the display of this
+/// computer. The server only gets a random cookie made for the session. A connection has to show
+/// it in its first packet (X Window System Protocol, "Connection Setup"), and gets the real one in
+/// its place.
+namespace ssh
+
+const COOKIE_NAME: str = "MIT-MAGIC-COOKIE-1"
+const COOKIE_SIZE: u64 = 16
+/// The setup packet with that name and cookie: 12 bytes, the name padded to 20, and the cookie.
+const SETUP_COOKIE: u64 = 32
+const SETUP_SIZE: u64 = 48
+/// How many connections may be without their cookie at once.
+const MAX_WAITING: u64 = 64
+const MAX_DISPLAY: u32 = 59535
+
+/// What `forward_x11` asks for.
+pub struct X11 {
+    /// The screen of the display: `Display.screen`.
+    pub screen: u32 = 0
+    /// Forwards one connection and no more.
+    pub single: bool = false
+    /// The display's own cookie of 16 bytes, as `Display.cookie` finds it, or empty for a display
+    /// that asks for none. It is never sent to the server.
+    pub cookie: Vec<u8> = Vec.new<u8>()
+}
+
+/// X11 as asked for on one session.
+struct Grant {
+    session: u32
+    fake: Vec<u8>
+    real: Vec<u8>
+    single: bool
+    /// The server said yes.
+    accepted: bool
+    /// The only connection has been made.
+    used: bool
+    /// The session has ended: only connections opened before may still come in.
+    over: bool
+}
+
+/// What is known of a channel's right to be here.
+@derive(std.Eq, std.Copy)
+enum Door {
+    Open
+    /// An X11 connection that hasn't shown its cookie. The program isn't told of it.
+    Waiting
+    /// It was refused, and waits for the server to close it. The program isn't told either.
+    Shut
+}
+
+/// Lets the programs of the session use our X11 display. Call it before `shell` or `exec`. The
+/// server answers with `Event.Accepted` or `Event.Refused` for `x11-req`, and each connection
+/// with the right cookie arrives as `Event.X11`.
+pub fn Client.forward_x11(mut c: Client, channel: u32, x: X11) needs { std.sys.Random } fails { SshError } {
+    if x.cookie.len() != 0 && x.cookie.len() != COOKIE_SIZE { fail broken("an X11 cookie has 16 bytes") }
+    let i: u64 = c.place(channel)?
+    if c.channels[i].close_wanted { fail broken("the channel is closed") }
+    for one in c.grants { if one.session == channel && !one.over { fail broken("X11 was asked for already") } }
+    let fake = random(COOKIE_SIZE)?
+    let out = std.bytes.Bytes.new()
+    put_bool(mut out, x.single)
+    put_text(mut out, COOKIE_NAME)
+    put_text(mut out, hex_of(fake.view_of()))
+    out.push_u32_be(x.screen)
+    c.grants.push(Grant { session: channel, fake, real: x.cookie.clone(), single: x.single, accepted: false, used: false, over: false })
+    c.ask(channel, "x11-req", true, out.view_of())?
+}
+
+/// The server's answer to `x11-req`.
+fn Client.x11_answer(mut c: Client, session: u32, yes: bool) {
+    if !yes {
+        c.x11_over(session)
+        return
+    }
+    for i in 0..c.grants.len() { if c.grants[i].session == session && !c.grants[i].over { c.grants[i].accepted = true } }
+}
+
+/// The sessions for which a new X11 connection may come now; none when it has to be refused.
+fn Client.x11_sessions(c: Client) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    let waiting: u64 = 0
+    let kept: u64 = 0
+    for one in c.channels {
+        if one.door == .Waiting { waiting += 1 }
+        if one.door != .Open { kept += 1 }
+    }
+    let many: bool = false
+    for one in c.grants {
+        if !one.accepted || one.used || one.over { continue }
+        let .Some(i) = c.find(one.session) else { continue }
+        if c.channels[i].close_wanted { continue }
+        if !one.single { many = true }
+        out.push(one.session)
+    }
+    // With single connections alone, no more may wait than can be let in.
+    if kept >= MAX_WAITING || (!many && waiting >= out.len()) { return Vec.new<u32>() }
+    out
+}
+
+/// Ends the forwarding of a session. What is already connected goes on (RFC 4254, section 6.3.1).
+fn Client.x11_over(mut c: Client, session: u32) {
+    for i in 0..c.grants.len() { if c.grants[i].session == session { c.grants[i].over = true } }
+    c.x11_tidy()
+}
+
+/// Forgets the cookies that no connection can use any more.
+priv fn Client.x11_tidy(mut c: Client) {
+    let left = Vec.new<Grant>()
+    for one in c.grants {
+        let useful: bool = !one.over
+        for channel in c.channels {
+            if channel.door != .Waiting { continue }
+            for session in channel.sessions { if session == one.session { useful = true } }
+        }
+        if useful { left.push(one.clone()) }
+    }
+    c.grants = left
+}
+
+/// Takes the first bytes of an X11 connection, and lets it in or closes it.
+fn Client.x11_knock(mut c: Client, i: u64, bytes: [u8]) needs { std.sys.Random } fails { SshError } {
+    if c.channels[i].door != .Waiting { return }
+    c.channels[i].setup.push_bytes(bytes)
+    let .Some(right) = setup_shape(c.channels[i].setup.view_of()) else { return }
+    if !right {
+        c.x11_shut(i)?
+        return
+    }
+    let found: Option<u64> = .None
+    let shown = c.channels[i].setup.view_range(SETUP_COOKIE, SETUP_SIZE).to_vec()
+    for n in 0..c.grants.len() {
+        // Each cookie is compared whole, whatever the others gave.
+        let same: bool = std.crypto.ct_eq(shown.view_of(), c.grants[n].fake.view_of())
+        let allowed: bool = !c.grants[n].used && has_number(c.channels[i].sessions.view_of(), c.grants[n].session)
+        if same && allowed { found = .Some(n) }
+    }
+    let .Some(n) = found else {
+        c.x11_shut(i)?
+        return
+    }
+    if c.grants[n].single { c.grants[n].used = true }
+    let id: u32 = c.channels[i].id
+    let came: u64 = c.channels[i].setup.len()
+    let real = setup_with(c.channels[i].setup.view_of(), c.grants[n].real.view_of())
+    // The program takes fewer bytes than came when there is no cookie: the window counts them all.
+    let gone: u64 = came - real.len()
+    c.channels[i].door = .Open
+    c.channels[i].setup.clear()
+    c.events.push_back(Event.X11 { channel: id, session: c.grants[n].session, from_host: c.channels[i].from_host.clone(), from_port: c.channels[i].from_port })
+    c.events.push_back(Event.Data { channel: id, bytes: real })
+    c.x11_tidy()
+    c.consumed(id, gone)?
+}
+
+/// Refuses an X11 connection that is already open as a channel.
+fn Client.x11_shut(mut c: Client, i: u64) needs { std.sys.Random } fails { SshError } {
+    if c.channels[i].door != .Waiting { return }
+    c.channels[i].door = .Shut
+    c.channels[i].setup.clear()
+    c.x11_tidy()
+    c.close(c.channels[i].id)?
+}
+
+priv fn has_number(list: [u32], number: u32) -> bool {
+    for one in list { if one == number { return true } }
+    false
+}
+
+/// Whether what has come so far is a setup packet with a cookie of ours; nothing while it isn't
+/// whole. What can't become one is refused at once.
+fn setup_shape(data: [u8]) -> Option<bool> {
+    if data.len() == 0 { return .None }
+    let little: bool = data[0] == 0x6C
+    if !little && data[0] != 0x42 { return .Some(false) }
+    if data.len() < 12 { return .None }
+    let name = std.bytes.of_str(COOKIE_NAME)
+    // Version 11.0, and the sizes of the name and of the cookie.
+    for (at, wanted) in [(2u64, 11u64), (4u64, 0u64), (6u64, name.len()), (8u64, COOKIE_SIZE)] {
+        let a: u64 = data[at].to_u64()
+        let b: u64 = data[at + 1].to_u64()
+        if (if little { b * 256 + a } else { a * 256 + b }) != wanted { return .Some(false) }
+    }
+    if data.len() < SETUP_SIZE { return .None }
+    for i in 0..name.len() { if data[12 + i] != name[i] { return .Some(false) } }
+    .Some(true)
+}
+
+/// A right setup packet, and what follows it, with the display's own cookie or with none.
+fn setup_with(data: [u8], cookie: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    if cookie.len() == COOKIE_SIZE {
+        out.push_bytes(data[0..SETUP_COOKIE])
+        out.push_bytes(cookie)
+    } else {
+        out.push_bytes(data[0..6])
+        out.push_bytes([0, 0, 0, 0])
+        out.push_bytes(data[10..12])
+    }
+    out.push_bytes(data[SETUP_SIZE..data.len()])
+    out.view_of().to_vec()
+}
+
+/// An X11 display, as the variable `DISPLAY` names it.
+pub struct Display {
+    /// Empty for this computer's own display: `:0` or `unix:0`.
+    pub host: str
+    pub number: u32
+    pub screen: u32
+}
+
+priv fn bad_display(text: str) -> SshError { SshError.Transport { message: "this isn't an X11 display: ${plain_text(text)}" } }
+
+/// Digits alone, up to `most`.
+priv fn small_number(text: str, most: u32) -> Option<u32> {
+    let value: u64 = 0
+    if text.is_empty() { return .None }
+    for b in std.bytes.of_str(text) {
+        if b < 48 || b > 57 { return .None }
+        value = value * 10 + (b - 48).to_u64()
+        if value > most.to_u64() { return .None }
+    }
+    .Some(value.to_u32())
+}
+
+/// Reads `host:display.screen`; the host and the screen may be left out. An IPv6 address goes in
+/// brackets.
+pub fn Display.parse(text: str) -> Display fails { SshError } {
+    let whole: str = text.trim().clone()
+    let colon: Option<u64> = .None
+    let data = std.bytes.of_str(whole)
+    for i in 0..data.len() { if data[i] == 58 { colon = .Some(i) } }
+    let .Some(at) = colon else { fail bad_display(whole) }
+    let host: str = whole[0..at].clone()
+    if host.starts_with("[") && host.ends_with("]") {
+        host = host[1..host.len() - 1].clone()
+        let six: bool = try { std.sys.IpAddr.parse(host)?.family() is .V6 } catch { _ => false }
+        if !six { fail bad_display(whole) }
+    } else {
+        // Two colons are for DECnet, and a path is for a socket of another system.
+        for b in std.bytes.of_str(host) { if b <= 32 || b == 127 || b == 47 || b == 58 || b == 91 || b == 93 { fail bad_display(whole) } }
+    }
+    if host == "unix" { host = "" }
+    let parts = Vec.new<str>()
+    let rest: str = whole[at + 1..whole.len()].clone()
+    for part in rest.split(".") { parts.push(part.clone()) }
+    if parts.len() > 2 { fail bad_display(whole) }
+    let .Some(number) = small_number(parts[0], MAX_DISPLAY) else { fail bad_display(whole) }
+    let screen: u32 = 0
+    if parts.len() == 2 {
+        let .Some(read) = small_number(parts[1], 0xFFFFFFFF) else { fail bad_display(whole) }
+        screen = read
+    }
+    Display { host, number, screen }
+}
+
+/// Where the display listens over TCP: the host and port 6000 and up.
+pub fn Display.address(d: Display) -> (str, u32) {
+    (if d.host.is_empty() { "127.0.0.1" } else { d.host.clone() }, 6000 + d.number)
+}
+
+/// The socket file of this computer's own display on Linux; nothing for one with a host.
+pub fn Display.socket(d: Display) -> Option<str> {
+    if d.host.is_empty() { .Some("/tmp/.X11-unix/X${d.number}") } else { .None }
+}
+
+/// Connects to the display: by its socket file on Linux when it has one, and by TCP otherwise.
+/// `timeout_ms` is for TCP.
+pub fn dial_display(d: Display, timeout_ms: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Dns, std.sys.Unix } fails { SshError } {
+    if std.os.target() is .Linux {
+        if d.socket() is .Some(path) {
+            return try { std.sys.Unix.connect(path)? } catch {
+                std.sys.IoError { kind, .. } => fail SshError.Transport { message: "the X11 display doesn't answer at $path: ${kind.message()}" },
+            }
+        }
+    }
+    let (host, port) = d.address()
+    dial(host, port, timeout_ms)?
+}
+
+priv fn get_field(data: [u8], mut at: u64) -> Vec<u8> fails { SshError } {
+    let size: u64 = get_u16(data, mut at)?
+    if size > data.len() - at { fail SshError.Key { message: "the Xauthority file is cut short" } }
+    at += size
+    data[at - size..at].to_vec()
+}
+
+priv fn get_u16(data: [u8], mut at: u64) -> u64 fails { SshError } {
+    if data.len() - at < 2 { fail SshError.Key { message: "the Xauthority file is cut short" } }
+    at += 2
+    data[at - 2].to_u64() * 256 + data[at - 1].to_u64()
+}
+
+/// Finds the cookie of the display in the bytes of an `.Xauthority` file, for `X11.cookie`.
+/// `computer` is the name of this computer. Entries with an address count only when the display's
+/// host is that address: names aren't looked up.
+pub fn Display.cookie(d: Display, file: [u8], computer: str) -> Option<Vec<u8>> fails { SshError } {
+    let own: bool = d.host.is_empty() || std.text.ascii_lower_str(d.host) == "localhost"
+    let addresses = Vec.new<Vec<u8>>()
+    for text in if own { ["127.0.0.1", "::1"].to_vec() } else { [d.host.clone()].to_vec() } {
+        let _ = try {
+            match std.sys.IpAddr.parse(text)? {
+                .V4(ip) => addresses.push(ip.octets()[0..4].to_vec()),
+                .V6(ip) => addresses.push(ip.octets()[0..16].to_vec()),
+            }
+            true
+        } catch { _ => false }
+    }
+    for one in addresses { if one == [127, 0, 0, 1] || one == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1] { own = true } }
+    let number: str = "${d.number}"
+    let at: u64 = 0
+    while at < file.len() {
+        let family: u64 = get_u16(file, mut at)?
+        let address = get_field(file, mut at)?
+        let display = get_field(file, mut at)?
+        let name = get_field(file, mut at)?
+        let cookie = get_field(file, mut at)?
+        let ours: bool = match family {
+            // Internet, Internet6, Local and Wild.
+            0 | 6 => {
+                let same: bool = false
+                for one in addresses { if one == address && address.len() == (if family == 0 { 4 } else { 16 }) { same = true } }
+                same
+            },
+            256 => own && (address.is_empty() || std.text.ascii_lower_str(std.text.from_utf8_lossy(address.view_of())) == std.text.ascii_lower_str(computer)),
+            65535 => true,
+            _ => false,
+        }
+        if !ours || (!display.is_empty() && display.view_of() != std.bytes.of_str(number)) || name.view_of() != std.bytes.of_str(COOKIE_NAME) { continue }
+        if cookie.len() != COOKIE_SIZE { fail SshError.Key { message: "the X11 cookie doesn't have 16 bytes" } }
+        return .Some(cookie)
+    }
+    .None
+}

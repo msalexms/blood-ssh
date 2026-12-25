@@ -212,7 +212,7 @@ priv fn curve_of_oid(oid: [u8]) -> str fails { SshError } {
     }
 }
 
-priv fn hex_of(data: [u8]) -> str {
+fn hex_of(data: [u8]) -> str {
     let out: str = ""
     for b in data { for n in [b >> 4, b & 15] { out.push("0123456789abcdef"[n.to_u64()..n.to_u64() + 1]) } }
     out

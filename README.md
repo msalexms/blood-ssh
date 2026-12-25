@@ -19,7 +19,7 @@ Requires Blood 0.0.19. Blood is pre-alpha, so expect this library to change with
 
 - Password, public key, keyboard-interactive and expired-password logins, and `Login` to try several in order.
 - Terminals, commands and subsystems such as `sftp`, several channels on one connection.
-- Tunnels in both directions, agent forwarding and jump hosts (`Route`, as `ssh -J`).
+- Tunnels in both directions, agent and X11 forwarding, and jump hosts (`Route`, as `ssh -J`).
 - Reads and writes OpenSSH `known_hosts`, including hashed names and revoked keys.
 - Reads Ed25519, ECDSA and RSA private keys in OpenSSH, PKCS#8 and PEM files.
 - Strict key exchange, and new keys after 1 GiB or 2^31 packets, or when you call `rekey`.
@@ -31,7 +31,7 @@ In your `package.blood`:
 
 ```blood
 deps: [
-    Dep { name: "ssh", source: .Git { url: "https://github.com/msalexms/blood-ssh", tag: "v0.1.0" }, caps: [.Net, .Random] }
+    Dep { name: "ssh", source: .Git { url: "https://github.com/msalexms/blood-ssh", tag: "v0.2.0" }, caps: [.Net, .Random] }
 ]
 ```
 
@@ -116,6 +116,24 @@ For files, open the `sftp` subsystem and give its channel to
 [blood-sftp](https://github.com/msalexms/blood-sftp) as a `Stream`: it has
 [a whole example](https://github.com/msalexms/blood-sftp/tree/main/examples/over_ssh).
 
+### X11 programs
+
+X11 forwarding is off unless you call `forward_x11`, before `shell` or `exec`:
+
+```blood
+let display = ssh.Display.parse(":0")? // the text of DISPLAY
+let cookie = display.cookie(xauthority, computer)? ?? [] // the bytes of .Xauthority, this computer's name
+client.forward_x11(channel, ssh.X11 { screen: display.screen, cookie })?
+```
+
+The server gets a random cookie, never yours. Each program that connects with it arrives as
+`Event.X11`, an open channel: connect to the display with `dial_display`, and pass the data both ways
+as with a tunnel. Your cookie is already in the first `Event.Data`. If the display doesn't answer,
+`close` the channel. A connection with another cookie is closed and you aren't told.
+
+> A program that reaches your display can read the keyboard and the screen of the others. Forward X11
+> only to servers that you trust.
+
 ## API
 
 | Area | API |
@@ -130,6 +148,7 @@ For files, open the `sftp` subsystem and give its channel to
 | Data | `send`, `finish`, `close`; `waiting` and `hold` to not run ahead of the other side |
 | Tunnels | `open_direct`, `listen` and `stop_listening` with `Event.Incoming` |
 | Agent | `forward_agent` and `Event.Agent`: you connect the channel to your agent |
+| X11 | `forward_x11` and `Event.X11`; `Display.parse`, `cookie`, `address` and `socket`, and `dial_display` |
 | Jump hosts | `Route`: each connection goes inside the one before, as `ssh -J` |
 | Socket | `dial`, or your own |
 
@@ -139,6 +158,9 @@ For files, open the `sftp` subsystem and give its channel to
 | --- | --- |
 | Linux | every change runs the tests and the example above against OpenSSH; not yet every algorithm, a tunnel or a jump host |
 | Windows | by hand against OpenSSH 9.7 and [AsyncSSH](https://github.com/ronf/asyncssh), with every algorithm below but `hmac-sha1-etm` and P-384 host keys |
+
+X11 forwarding is tested only against a server and X11 programs made up by the tests, not yet with
+OpenSSH or a real display. `dial_display` is tested over TCP, not yet with a display's socket file.
 
 ## Standards
 
@@ -157,7 +179,8 @@ Algorithms offered, the preferred one first:
 | [RFC 4250](https://www.rfc-editor.org/rfc/rfc4250), [4251](https://www.rfc-editor.org/rfc/rfc4251) | numbers, architecture and data types |
 | [RFC 4252](https://www.rfc-editor.org/rfc/rfc4252) | login: `none`, `password` and `publickey`; not `hostbased` |
 | [RFC 4253](https://www.rfc-editor.org/rfc/rfc4253) | transport |
-| [RFC 4254](https://www.rfc-editor.org/rfc/rfc4254) | sessions, pseudo-terminals and TCP forwarding; not X11 |
+| [RFC 4254](https://www.rfc-editor.org/rfc/rfc4254) | sessions, pseudo-terminals, TCP and X11 forwarding |
+| [X Window System Protocol](https://www.x.org/releases/X11R7.7/doc/xproto/x11protocol.txt) | the first packet of an X11 connection, in both byte orders, to check and change its cookie |
 | [RFC 4256](https://www.rfc-editor.org/rfc/rfc4256) | keyboard-interactive |
 | [RFC 4344](https://www.rfc-editor.org/rfc/rfc4344) | counter mode, and when to change keys |
 | [RFC 4419](https://www.rfc-editor.org/rfc/rfc4419), [5656](https://www.rfc-editor.org/rfc/rfc5656), [8268](https://www.rfc-editor.org/rfc/rfc8268), [8731](https://www.rfc-editor.org/rfc/rfc8731) | group exchange (2048 to 8192 bits), ECDH and ECDSA on the NIST curves, fixed groups 14, 16 and 18, Curve25519 |
@@ -175,9 +198,12 @@ A server that has nothing newer is refused.
 ## Limits
 
 - Client only.
-- No compression, certificates, host-based login, X11 forwarding, post-quantum key exchange, PuTTY
+- No compression, certificates, host-based login, post-quantum key exchange, PuTTY
   key files or hardware keys. `@cert-authority` lines of `known_hosts` are skipped.
 - It doesn't talk to `ssh-agent` to log in: it uses the key files you give it.
+- X11 only with `MIT-MAGIC-COOKIE-1`, and at most 64 connections that haven't shown their cookie yet.
+  They don't expire, as `Client` has no clock. There is no untrusted mode, as in `ssh -X`.
+- `Display.cookie` doesn't look names up: for a display on another computer, give its address.
 - RSA keys from 2048 to 16384 bits.
 
 ## Development
