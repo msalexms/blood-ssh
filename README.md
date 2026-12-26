@@ -2,7 +2,7 @@
 
 # blood-ssh
 
-[![CI](https://github.com/msalexms/blood-ssh/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/msalexms/blood-ssh/actions/workflows/test.yml) [![Release](https://img.shields.io/github/v/release/msalexms/blood-ssh?color=d3202f)](https://github.com/msalexms/blood-ssh/releases) ![Blood 0.0.19](https://img.shields.io/badge/Blood-0.0.19-d3202f) ![Platforms: Linux, Windows](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-grey) [![Licence: MIT](https://img.shields.io/badge/licence-MIT-grey)](LICENSE)
+[![CI](https://github.com/msalexms/blood-ssh/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/msalexms/blood-ssh/actions/workflows/test.yml) [![Release](https://img.shields.io/github/v/release/msalexms/blood-ssh?color=d3202f)](https://github.com/msalexms/blood-ssh/releases) ![Blood 0.0.23](https://img.shields.io/badge/Blood-0.0.23-d3202f) ![Platforms: Linux, Windows](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-grey) [![Licence: MIT](https://img.shields.io/badge/licence-MIT-grey)](LICENSE)
 
 **An SSH 2 client for Blood, written from the RFCs.**
 
@@ -10,7 +10,7 @@ It has its own key exchange, ciphers, logins and channels, for terminals, comman
 jump hosts. It runs no `ssh` program, links no C library and has no dependencies. The protocol does no
 I/O of its own, so it works over a socket, inside another connection or in a test.
 
-Requires Blood 0.0.19. Blood is pre-alpha, so expect this library to change with it.
+Requires Blood 0.0.23. With Blood 0.0.19, use [`v0.2.0`](https://github.com/msalexms/blood-ssh/tree/v0.2.0). Blood is pre-alpha, so expect this library to change with it.
 
 > Nobody has audited this code, nor the cryptography of Blood's standard library that it uses.
 > Think twice before trusting it with servers that matter.
@@ -31,7 +31,7 @@ In your `package.blood`:
 
 ```blood
 deps: [
-    Dep { name: "ssh", source: .Git { url: "https://github.com/msalexms/blood-ssh", tag: "v0.2.0" }, caps: [.Net, .Random] }
+    Dep { name: "ssh", source: .Git { url: "https://github.com/msalexms/blood-ssh", tag: "v0.2.1" }, caps: [.Net, .Random] }
 ]
 ```
 

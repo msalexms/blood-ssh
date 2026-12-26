@@ -2,6 +2,6 @@
 /// program. The protocol does no I/O of its own.
 Package {
     name: "ssh"
-    version: "0.2.0"
+    version: "0.2.1"
     src: "."
 }

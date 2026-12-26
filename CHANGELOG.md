@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.1
+
+For Blood 0.0.23. It does the same as 0.2.0, which is the one for Blood 0.0.19.
+
 ## 0.2.0
 
 - X11 forwarding: `forward_x11` and `Event.X11`, off unless asked for. The server gets a random
