@@ -38,3 +38,13 @@ test "known_hosts is read as OpenSSH does" {
     assert forget(added, "NEW.host", 2022) == "$text\n"
     assert answer(known(forget(text, "web.lan", 22), "web.lan", 22, ed)) == "unknown"
 }
+
+test "forgetting a host leaves the others of its line" {
+    let key: str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDbdBQ/Txzvq0nrcGefei7PqtCmeCQfZV+rJ/+SrQWZ7 someone"
+    let ed = PublicKey.parse_line(key)?
+    assert forget("web,db,!bad $key\r\n", "WEB", 22) == "db,!bad $key\r\n"
+    assert forget("web,!bad $key\nx", "web", 22) == "x"
+    let text = forget("[web.x]:2222,*.x $key", "web.x", 22)
+    assert text == "[web.x]:2222,*.x,!web.x $key"
+    assert answer(known(text, "web.x", 22, ed)) == "unknown" && answer(known(text, "db.x", 22, ed)) == "trusted" && answer(known(text, "web.x", 2222, ed)) == "trusted"
+}

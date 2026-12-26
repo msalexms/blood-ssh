@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.2
+
+- Security: a question for a code (`Passcode`, `One-time password`) could be answered with the password. `Login.asked` leaves it to the person.
+- Security: until the server uses its first keys, no message of the login or of a channel is accepted.
+- `Login.partly`: for servers that want two things, as a password and a key. What wasn't taken before is tried again.
+- `forget` leaves the other hosts of a line in it.
+- AES-CTR is about ten times as fast. It still looks nothing up in memory by the key or the data.
+
 ## 0.2.0
 
 - X11 forwarding: `forward_x11` and `Event.X11`, off unless asked for. The server gets a random

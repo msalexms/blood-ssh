@@ -31,7 +31,7 @@ In your `package.blood`:
 
 ```blood
 deps: [
-    Dep { name: "ssh", source: .Git { url: "https://github.com/msalexms/blood-ssh", tag: "v0.2.0" }, caps: [.Net, .Random] }
+    Dep { name: "ssh", source: .Git { url: "https://github.com/msalexms/blood-ssh", tag: "v0.2.2" }, caps: [.Net, .Random] }
 ]
 ```
 
@@ -75,8 +75,9 @@ fn run(host: str, port: u32, user: str, password: str, command: str) needs { std
                     else { fail ssh.SshError.HostKey { message: "unknown key ${key.fingerprint()}" } }
                 },
                 .Ready => login.start(mut client)?,
-                .LoginRefused { methods, .. } => {
-                    if !login.refused(mut client, methods.view_of())? { fail ssh.SshError.Transport { message: "login refused" } }
+                .LoginRefused { methods, partial } => {
+                    let more = if partial { login.partly(mut client, methods.view_of())? } else { login.refused(mut client, methods.view_of())? }
+                    if !more { fail ssh.SshError.Transport { message: "login refused" } }
                 },
                 .Questions { questions, .. } => {
                     if !login.asked(mut client, questions.view_of())? { fail ssh.SshError.Transport { message: "the server asks for more" } }

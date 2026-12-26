@@ -58,18 +58,43 @@ pub fn known_types(text: str, host: str, port: u32) -> Vec<str> {
 /// The line to add to `known_hosts` for a key that has been accepted.
 pub fn known_line(host: str, port: u32, key: PublicKey) -> str { "${known_name(host, port)} ${key.line()}" }
 
-/// The text of `known_hosts` without the lines of `host`; those of a revoked key stay.
+/// The text of `known_hosts` without the keys of `host`; those of a revoked key stay. A line that is
+/// for other hosts too stays for them.
 pub fn forget(text: str, host: str, port: u32) -> str {
     let name = known_name(host, port)
     let out: str = ""
     let first: bool = true
     for raw in text.split("\n") {
-        if read_known(raw) is .Some(line) { if line.mark.is_empty() && matches(line.hosts, name) { continue } }
+        let line: str = raw.clone()
+        if read_known(raw) is .Some(known) {
+            if known.mark.is_empty() && matches(known.hosts, name) {
+                let left = hosts_without(known.hosts, name)
+                if left.is_empty() { continue }
+                let from = raw.trim_start()
+                line = "$left${from[known.hosts.len()..from.len()]}"
+            }
+        }
         if !first { out.push("\n") }
         first = false
-        out.push(raw)
+        out.push(line)
     }
     out
+}
+
+/// The first field of a line without `name`; empty when it is for nobody else.
+priv fn hosts_without(hosts: str, name: str) -> str {
+    if hosts.starts_with("|") { return "" }
+    let out: str = ""
+    let others: bool = false
+    for one in hosts.split(",") {
+        if std.text.ascii_lower_str(one) == name { continue }
+        if !one.starts_with("!") { others = true }
+        if !out.is_empty() { out.push(",") }
+        out.push(one)
+    }
+    if !others { return "" }
+    // It was also for a pattern.
+    if matches(out, name) { "$out,!$name" } else { out }
 }
 
 priv struct KnownLine {
