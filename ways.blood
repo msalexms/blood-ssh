@@ -54,6 +54,21 @@ pub fn Login.refused(mut l: Login, mut c: Client, methods: [str]) -> bool needs 
     l.go_on(mut c)?
 }
 
+/// Call it instead of `refused` when `Event.LoginRefused` is `partial`: what was tried is right, but
+/// the server wants something else too. Everything but that is tried again from the start, as a key
+/// that the server didn't take before it may take now. False as in `refused`.
+pub fn Login.partly(mut l: Login, mut c: Client, methods: [str]) -> bool needs { std.sys.Random } fails { SshError } {
+    l.methods.clear()
+    for m in methods { l.methods.push(m.clone()) }
+    if l.sent {
+        let used = l.at
+        let rest = std.mem.replace(mut l.ways, Vec.new<Way>())
+        for i in 0..rest.len() { if i != used { l.ways.push(rest[i].clone()) } }
+        l.at = 0
+    }
+    l.go_on(mut c)?
+}
+
 /// Goes on with what has been added since the server refused the rest. False when it takes none.
 pub fn Login.go_on(mut l: Login, mut c: Client) -> bool needs { std.sys.Random } fails { SshError } {
     l.sent = false
@@ -101,7 +116,22 @@ pub fn Login.asked(mut l: Login, mut c: Client, questions: [Question]) -> bool n
     true
 }
 
+/// Whether it is for the password that one always uses, and not for a new one or for a code.
 priv fn asks_password(q: Question) -> bool {
-    let text = std.text.ascii_lower_str(q.text)
-    !q.echo && (text.contains("pass") || text.contains("contrase") || text.contains("mot de") || text.contains("kennwort") || text.contains("clave"))
+    let low = std.text.ascii_lower_str(q.text)
+    // Its words, each between spaces, without the `user@host` that some servers put before.
+    let words = std.bytes.Bytes.new()
+    words.push_byte(32)
+    for word in low.split(" ") {
+        if word.contains("@") { continue }
+        for b in std.bytes.of_str(word) { words.push_byte(if b >= 'a' && b <= 'z' { b } else { 32u8 }) }
+        words.push_byte(32)
+    }
+    let text = words.into_str_lossy()
+    for other in [" one time ", " onetime ", " otp ", " totp ", " code ", " passcode ", " token ", " digo ", " codigo ", " uso ", " verification ", " authenticator ", " new ", " nueva ", " again ", " retype "] {
+        if text.contains(other) { return false }
+    }
+    let found: bool = false
+    for word in [" password ", " passwd ", " passwort ", "contrase", " clave ", " mot de pass", " kennwort ", " senha "] { if text.contains(word) { found = true } }
+    found && !q.echo
 }

@@ -4,7 +4,8 @@ namespace ssh
 
 /// A running AES-CTR stream: encrypting and decrypting are the same.
 pub struct AesCtr {
-    priv round_keys: [u8; 240]
+    /// Eight words for each round, as `Planes` with the key on the four blocks.
+    priv round_keys: [u64; 120]
     priv rounds: u64
     priv counter: [u8; 16]
     /// Keystream ready to use, from `used` on.
@@ -15,14 +16,143 @@ pub struct AesCtr {
 /// Eight bits of 64 bytes at a time: bit `i` of every byte is in word `i`.
 priv struct Planes { b: [u64; 8] }
 
-/// The S-box over 64 bytes at once: the inverse, then the affine map.
-priv fn sub_planes(x: Planes) -> Planes {
-    let inv = invert(x)
+/// The S-box over 64 bytes at once, with the 113 gates of Boyar and Peralta ("A small depth-16
+/// circuit for the AES S-box", 2011): the names are theirs, from the highest bit to the lowest.
+priv fn sub_planes(p: Planes) -> Planes {
+    let (x0, x1, x2, x3, x4, x5, x6, x7) = (p.b[7], p.b[6], p.b[5], p.b[4], p.b[3], p.b[2], p.b[1], p.b[0])
+    let y14 = x3 ^ x5
+    let y13 = x0 ^ x6
+    let y9 = x0 ^ x3
+    let y8 = x0 ^ x5
+    let t0 = x1 ^ x2
+    let y1 = t0 ^ x7
+    let y4 = y1 ^ x3
+    let y12 = y13 ^ y14
+    let y2 = y1 ^ x0
+    let y5 = y1 ^ x6
+    let y3 = y5 ^ y8
+    let t1 = x4 ^ y12
+    let y15 = t1 ^ x5
+    let y20 = t1 ^ x1
+    let y6 = y15 ^ x7
+    let y10 = y15 ^ t0
+    let y11 = y20 ^ y9
+    let y7 = x7 ^ y11
+    let y17 = y10 ^ y11
+    let y19 = y10 ^ y8
+    let y16 = t0 ^ y11
+    let y21 = y13 ^ y16
+    let y18 = x0 ^ y16
+
+    let t2 = y12 & y15
+    let t4 = (y3 & y6) ^ t2
+    let t6 = (y4 & x7) ^ t2
+    let t7 = y13 & y16
+    let t9 = (y5 & y1) ^ t7
+    let t11 = (y2 & y7) ^ t7
+    let t12 = y9 & y11
+    let t14 = (y14 & y17) ^ t12
+    let t16 = (y8 & y10) ^ t12
+    let t21 = t4 ^ t14 ^ y20
+    let t22 = t6 ^ t16 ^ y19
+    let t23 = t9 ^ t14 ^ y21
+    let t24 = t11 ^ t16 ^ y18
+    let t25 = t21 ^ t22
+    let t26 = t21 & t23
+    let t27 = t24 ^ t26
+    let t29 = (t25 & t27) ^ t22
+    let t33 = ((t22 ^ t26) & (t23 ^ t24)) ^ t24
+    let t36 = t24 & (t27 ^ t33)
+    let t37 = t36 ^ t23 ^ t33
+    let t40 = t25 ^ (t29 & (t27 ^ t36))
+    let t41 = t40 ^ t37
+    let t42 = t29 ^ t33
+    let t43 = t29 ^ t40
+    let t44 = t33 ^ t37
+    let t45 = t42 ^ t41
+
+    let z2 = t33 & x7
+    let z3 = t43 & y16
+    let z4 = t40 & y1
+    let z5 = t29 & y7
+    let z7 = t45 & y17
+    let z10 = t37 & y3
+    let z12 = t43 & y13
+    let z16 = t45 & y14
+    let t46 = (t42 & y9) ^ z16
+    let t48 = z5 ^ (t40 & y5)
+    let t53 = (t44 & y15) ^ z3
+    let t57 = z2 ^ z12 ^ t53
+    let t58 = z4 ^ t46
+    let t59 = z3 ^ (t42 & y11) ^ z7
+    let t62 = z7 ^ (t41 & y10) ^ t58
+    let t63 = (t44 & y12) ^ z10 ^ t58
+    let t64 = z4 ^ t59
+    let t65 = (t29 & y2) ^ t57 ^ t62
+    let t66 = (t37 & y6) ^ t63
+    let s3 = t53 ^ t66
+    Planes { b: [
+        ~(t48 ^ t46 ^ t57), ~(z12 ^ t48 ^ t62), z10 ^ (t33 & y4) ^ t65, z2 ^ z5 ^ t66,
+        s3, ~(z16 ^ (t41 & y8) ^ t64 ^ t65), ~(t64 ^ s3), t59 ^ t63,
+    ] }
+}
+
+/// The bits of eight bytes turned: bit `i` of byte `j` goes to bit `j` of byte `i`, and back.
+priv fn turned(word: u64) -> u64 {
+    let x: u64 = word
+    let t: u64 = (x ^ (x >> 7)) & 0x00AA00AA00AA00AA
+    x = x ^ t ^ (t << 7)
+    t = (x ^ (x >> 14)) & 0x0000CCCC0000CCCC
+    x = x ^ t ^ (t << 14)
+    t = (x ^ (x >> 28)) & 0x00000000F0F0F0F0
+    x ^ t ^ (t << 28)
+}
+
+priv fn to_planes(s: [u8; 64]) -> Planes {
+    let out = Planes { b: [0u64; 8] }
+    for n in 0..8u64 {
+        let word: u64 = 0
+        for j in 0..8u64 { word = word | (s[8 * n + j].to_u64() << (8 * j)) }
+        word = turned(word)
+        for i in 0..8u64 { out.b[i] = out.b[i] | (((word >> (8 * i)) & 0xFF) << (8 * n)) }
+    }
+    out
+}
+
+priv fn from_planes(p: Planes) -> [u8; 64] {
+    let out: [u8; 64] = [0u8; 64]
+    for n in 0..8u64 {
+        let word: u64 = 0
+        for i in 0..8u64 { word = word | (((p.b[i] >> (8 * n)) & 0xFF) << (8 * i)) }
+        word = turned(word)
+        for j in 0..8u64 { out[8 * n + j] = ((word >> (8 * j)) & 0xFF).to_u8() }
+    }
+    out
+}
+
+/// ShiftRows on a plane: row `r` of each block goes `r` columns to the left.
+priv fn shift_rows(x: u64) -> u64 {
+    (x & 0x1111111111111111)
+        | ((x & 0x2220222022202220) >> 4) | ((x & 0x0002000200020002) << 12)
+        | ((x & 0x4400440044004400) >> 8) | ((x & 0x0044004400440044) << 8)
+        | ((x & 0x8000800080008000) >> 12) | ((x & 0x0888088808880888) << 4)
+}
+
+/// MixColumns: each byte is `2(a + b) + b + c + d`, with `b`, `c` and `d` the next ones of its column.
+priv fn mix_columns(p: Planes) -> Planes {
+    let next: [u64; 8] = [0u64; 8]
+    let sum: [u64; 8] = [0u64; 8]
+    for i in 0..8u64 {
+        next[i] = ((p.b[i] >> 1) & 0x7777777777777777) | ((p.b[i] & 0x1111111111111111) << 3)
+        sum[i] = p.b[i] ^ next[i]
+    }
+    let high = sum[7]
+    let twice: [u64; 8] = [high, sum[0] ^ high, sum[1], sum[2] ^ high, sum[3] ^ high, sum[4], sum[5], sum[6]]
     let out = Planes { b: [0u64; 8] }
     for i in 0..8u64 {
-        out.b[i] = inv.b[i] ^ inv.b[(i + 4) % 8] ^ inv.b[(i + 5) % 8] ^ inv.b[(i + 6) % 8] ^ inv.b[(i + 7) % 8]
+        let far = ((sum[i] >> 2) & 0x3333333333333333) | ((sum[i] & 0x3333333333333333) << 2)
+        out.b[i] = twice[i] ^ next[i] ^ far
     }
-    for i in [0u64, 1u64, 5u64, 6u64] { out.b[i] = ~out.b[i] }
     out
 }
 
@@ -116,17 +246,27 @@ priv fn expand(key: [u8]) -> ([u8; 240], u64) {
 /// `key` has 16, 24 or 32 bytes and `iv` 16.
 pub fn AesCtr.new(key: [u8], iv: [u8]) -> AesCtr requires (key.len() == 16 || key.len() == 24 || key.len() == 32) && iv.len() == 16 {
     let (w, rounds) = expand(key)
+    let keys: [u64; 120] = [0u64; 120]
+    for round in 0..rounds + 1 {
+        let four: [u8; 64] = [0u8; 64]
+        for i in 0..64u64 { four[i] = w[16 * round + i % 16] }
+        let planes = to_planes(four)
+        for i in 0..8u64 { keys[8 * round + i] = planes.b[i] }
+    }
     let counter: [u8; 16] = [0u8; 16]
     for i in 0..16u64 { counter[i] = iv[i] }
-    AesCtr { round_keys: w, rounds, counter, stream: [0u8; 128], used: 128 }
+    AesCtr { round_keys: keys, rounds, counter, stream: [0u8; 128], used: 128 }
 }
 
 /// Encrypts or decrypts `data` in place, going on where the last call ended.
 pub fn AesCtr.apply(mut c: AesCtr, mut data: [u8]) {
-    for i in 0..data.len() {
+    let at: u64 = 0
+    while at < data.len() {
         if c.used == 128 { c.refill() }
-        data[i] = data[i] ^ c.stream[c.used]
-        c.used += 1
+        let n: u64 = std.num.min(data.len() - at, 128 - c.used)
+        for i in 0..n { data[at + i] = data[at + i] ^ c.stream[c.used + i] }
+        at += n
+        c.used += n
     }
 }
 
@@ -135,7 +275,7 @@ priv fn AesCtr.refill(mut c: AesCtr) {
     for half in 0..2u64 {
         let s: [u8; 64] = [0u8; 64]
         for block in 0..4u64 {
-            for i in 0..16u64 { s[16 * block + i] = c.counter[i] ^ c.round_keys[i] }
+            for i in 0..16u64 { s[16 * block + i] = c.counter[i] }
             let carry: u32 = 1
             for n in 0..16u64 {
                 let sum: u32 = c.counter[15 - n].to_u32() + carry
@@ -143,27 +283,15 @@ priv fn AesCtr.refill(mut c: AesCtr) {
                 carry = sum >> 8
             }
         }
+        let p = to_planes(s)
+        for i in 0..8u64 { p.b[i] = p.b[i] ^ c.round_keys[i] }
         for round in 1..c.rounds + 1 {
-            sub_bytes(mut s, 64)
-            let t: [u8; 64] = [0u8; 64]
-            for block in 0..4u64 {
-                for col in 0..4u64 {
-                    // ShiftRows takes row r from the column r to the right.
-                    let a: [u8; 4] = [0u8; 4]
-                    for r in 0..4u64 { a[r] = s[16 * block + 4 * ((col + r) % 4) + r] }
-                    let to: u64 = 16 * block + 4 * col
-                    for r in 0..4u64 {
-                        let mixed: u8 = if round == c.rounds {
-                            a[r]
-                        } else {
-                            double(a[r]) ^ double(a[(r + 1) % 4]) ^ a[(r + 1) % 4] ^ a[(r + 2) % 4] ^ a[(r + 3) % 4]
-                        }
-                        t[to + r] = mixed ^ c.round_keys[16 * round + 4 * col + r]
-                    }
-                }
-            }
-            s = t
+            p = sub_planes(p)
+            for i in 0..8u64 { p.b[i] = shift_rows(p.b[i]) }
+            if round < c.rounds { p = mix_columns(p) }
+            for i in 0..8u64 { p.b[i] = p.b[i] ^ c.round_keys[8 * round + i] }
         }
+        s = from_planes(p)
         for i in 0..64u64 { c.stream[64 * half + i] = s[i] }
     }
     c.used = 0

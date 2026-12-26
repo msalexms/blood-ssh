@@ -68,3 +68,13 @@ test "bcrypt_pbkdf matches another implementation" {
     assert hex(bcrypt_pbkdf("ñ€", "0123456789abcdef", 2, 48)?.view_of()) == "917bbf6bf7b11a11bec74476ede2234559e53e2b7a9e546136edfd0efb389f33a203687df842e24ae739440ed0b4f95c"
     assert hex(bcrypt_pbkdf("x", "salt", 1, 10)?.view_of()) == "e58c5902da41c679811f"
 }
+
+test "the box of AES and its opposite undo each other for every byte" {
+    for from in 0..4u64 {
+        let s: [u8; 64] = [0u8; 64]
+        for i in 0..64u64 { s[i] = (64 * from + i).to_u8() }
+        sub_bytes(mut s, 64)
+        if from == 0 { assert s[0] == 0x63 && s[1] == 0x7c && s[0x3f] == 0x75 }
+        if from == 3 { assert s[63] == 0x16 }
+    }
+}

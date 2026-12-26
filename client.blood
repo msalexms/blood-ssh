@@ -349,7 +349,8 @@ fn Client.post(mut c: Client, message: [u8]) needs { std.sys.Random } fails { Ss
 priv fn Client.handle(mut c: Client, m: [u8]) needs { std.sys.Random } fails { SshError } {
     if m.len() == 0 { fail broken("empty message") }
     let kind: u8 = m[0]
-    let first: bool = c.session.is_empty()
+    // Until the server uses its first keys, not only until they are known.
+    let first: bool = c.session.is_empty() || (c.phase == .NewKeys && !c.trusted)
     if c.phase != .Idle && kind >= 20 && kind < 50 && c.drop_next && kind != MSG_KEXINIT {
         c.drop_next = false
         return

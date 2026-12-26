@@ -1,0 +1,26 @@
+namespace ssh
+
+test "only the usual password is given as an answer" {
+    for text in ["Password:", "ana@code.lan's password: ", "Contraseña: ", "Mot de passe :", "Kennwort: ", "(current) UNIX password: ", "Clave:"] {
+        assert asks_password(Question { text: text.clone(), echo: false })
+        assert !asks_password(Question { text: text.clone(), echo: true })
+    }
+    for text in ["Passcode: ", "One-time password (OATH) for `ana': ", "Passcode or option (1-3): ", "Contraseña de un solo uso: ", "Password token code:", "New password: ", "Retype password:", "OTP Password:", "Verification code: ", "PIN: "] {
+        assert !asks_password(Question { text: text.clone(), echo: false })
+    }
+}
+
+test "after half a login, what was not taken before is tried again" {
+    provide { std.sys.Random.Fixed } {
+        let c = Client.new(Options {})?
+        c.trusted = true
+        c.phase = .Idle
+        let l = Login.new("ana", [Way.Password { password: "one" }, Way.Password { password: "two" }])
+        l.start(mut c)?
+        assert l.refused(mut c, ["password"])? && l.at == 1
+        // The second is right, and the server wants more: the first is left.
+        assert l.partly(mut c, ["password"])? && l.at == 0 && l.ways.len() == 1
+        // And when that is right too there is nothing left.
+        assert !l.partly(mut c, ["publickey"])? && l.ways.is_empty()
+    }
+}
